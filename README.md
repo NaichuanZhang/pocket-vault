@@ -25,10 +25,12 @@ plain English, what ran, what failed and what changed, and it retries failed nig
 Once the phone (plus S3) holds a verified copy, the cloud services only need to hold *recent* photos, which fits in
 the free tiers (iCloud 5 GB, Google 15 GB).
 
-<p align="center"><img src="docs/img/cost-10yr.png" alt="Money saved over 10 years by library size: at 45 GB $286 vs paying for both, $47 vs iCloud+ only, $167 vs Google One only" width="100%"></p>
+<p align="center"><img src="docs/img/savings-vs-icloud.png" alt="Money saved over 10 years vs iCloud+, by library size: $47 at 45 GB, over $1,000 above 200 GB" width="100%"></p>
+
+<p align="center"><img src="docs/img/savings-vs-google-one.png" alt="Money saved over 10 years vs Google One, by library size: $167 at 45 GB, over $1,000 above 200 GB" width="100%"></p>
 
 Savings grow with library size: under 50 GB the phone's electricity (about $66 over 10 years) eats most of the
-iCloud+ saving, but at 200 GB and above it's over $1,000 for a single subscription. Assumptions are in
+iCloud+ saving, but above 200 GB it's over $1,000 against either subscription. Assumptions are in
 [docs/cost.md](docs/cost.md).
 
 ## How it works
