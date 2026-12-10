@@ -432,6 +432,12 @@ def gp_zips():
                 if re.match(r"^takeout-.*\.zip\.part$", n, re.I) and not any(z["name"] + ".part" == n for z in out):
                     p = os.path.join(d, n)
                     out.append({"path": p[:-5], "name": n[:-5], "bytes": os.path.getsize(p), "mtime": iso(mtime(p)), "downloading": True})
+                # Firefox (Android) writes in-progress downloads as .pending-<id>-<name>
+                m = re.match(r"^\.pending-\d+-(takeout-.*\.zip)$", n, re.I)
+                if m and not any(z["name"] == m.group(1) for z in out):
+                    p = os.path.join(d, n)
+                    out.append({"path": os.path.join(d, m.group(1)), "name": m.group(1), "bytes": os.path.getsize(p),
+                                "mtime": iso(mtime(p)), "downloading": True})
         except OSError:
             pass
     return out

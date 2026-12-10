@@ -29,5 +29,5 @@ if [ ! -f "$HOME/.config/pocket-vault/vault.conf" ]; then
 fi
 [ "$CHECK" = --check ] && exit 0
 for b in backup-dash gphotos-import; do ln -sf "$HOME/bin/$b" "$PREFIX/bin/$b"; done
-sv restart backup-dash 2>/dev/null || true
+sv restart "$SV/backup-dash" 2>/dev/null || true
 echo "done. Dashboard: http://127.0.0.1:${BACKUP_DASH_PORT:-8099}/  (next: see docs/setup.md, step 5 sign-ins)"
