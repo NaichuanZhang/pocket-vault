@@ -1,0 +1,163 @@
+{
+ "schema_version": 3,
+ "diagram_type": "lifecycle",
+ "meta": {
+  "title": "Retry engine: what happens after a bad night",
+  "locale": "en",
+  "output": "docs/diagrams/retry.html",
+  "quality_profile": "showcase"
+ },
+ "mainPath": [
+  "healthy",
+  "incident",
+  "waiting",
+  "running",
+  "recovered"
+ ],
+ "states": [
+  {
+   "id": "healthy",
+   "type": "start",
+   "label": "Healthy",
+   "sublabel": "last night ok",
+   "step": "01"
+  },
+  {
+   "id": "incident",
+   "type": "decision",
+   "label": "Incident",
+   "sublabel": "failed or missed night",
+   "tag": "+90 min grace",
+   "step": "02"
+  },
+  {
+   "id": "waiting",
+   "type": "waiting",
+   "label": "Retry scheduled",
+   "sublabel": "+10m · +30m · +2h · +6h",
+   "tag": "not 02:30–04:30",
+   "step": "03"
+  },
+  {
+   "id": "running",
+   "type": "active",
+   "label": "Re-running",
+   "sublabel": "icloud-nightly, copy only",
+   "tag": "one job at a time",
+   "step": "04"
+  },
+  {
+   "id": "recovered",
+   "type": "success",
+   "label": "Recovered",
+   "sublabel": "all steps ok",
+   "step": "05"
+  },
+  {
+   "id": "blocked",
+   "type": "waiting",
+   "label": "Needs sign-in",
+   "sublabel": "Apple session expired",
+   "tag": "no auto retry"
+  },
+  {
+   "id": "gaveup",
+   "type": "failure",
+   "label": "Gave up",
+   "sublabel": "4 attempts failed",
+   "tag": "asks you"
+  }
+ ],
+ "transitions": [
+  {
+   "id": "t1",
+   "from": "healthy",
+   "to": "incident",
+   "label": "FAILED / missed",
+   "variant": "security"
+  },
+  {
+   "id": "t2",
+   "from": "incident",
+   "to": "waiting",
+   "label": "schedule"
+  },
+  {
+   "id": "t3",
+   "from": "waiting",
+   "to": "running",
+   "label": "time reached"
+  },
+  {
+   "id": "t4",
+   "from": "running",
+   "to": "recovered",
+   "label": "ok",
+   "variant": "emphasis"
+  },
+  {
+   "id": "t5",
+   "from": "running",
+   "to": "waiting",
+   "label": "failed, tries left"
+  },
+  {
+   "id": "t6",
+   "from": "running",
+   "to": "gaveup",
+   "label": "4th failure",
+   "variant": "security"
+  },
+  {
+   "id": "t7",
+   "from": "incident",
+   "to": "blocked",
+   "label": "sign-in error",
+   "variant": "security"
+  },
+  {
+   "id": "t8",
+   "from": "blocked",
+   "to": "running",
+   "label": "you sign in + tap Retry"
+  },
+  {
+   "id": "t9",
+   "from": "gaveup",
+   "to": "running",
+   "label": "tap Retry"
+  },
+  {
+   "id": "t12",
+   "from": "recovered",
+   "to": "healthy",
+   "label": "incident closed"
+  }
+ ],
+ "cards": [
+  {
+   "dot": "amber",
+   "title": "Why no retry on sign-in errors",
+   "items": [
+    "Retrying can't fix an expired session",
+    "Repeated failed logins can lock the Apple ID"
+   ]
+  },
+  {
+   "dot": "cyan",
+   "title": "Safe to repeat",
+   "items": [
+    "Every step only copies what is missing",
+    "Nothing is ever deleted from iCloud"
+   ]
+  },
+  {
+   "dot": "slate",
+   "title": "Manual control",
+   "items": [
+    "'Retry backup now' starts a run from any state",
+    "Auto-retry can be switched off in the app"
+   ]
+  }
+ ]
+}

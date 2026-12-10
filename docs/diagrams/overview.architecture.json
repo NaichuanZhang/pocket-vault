@@ -1,0 +1,203 @@
+{
+ "schema_version": 1,
+ "diagram_type": "architecture",
+ "meta": {
+  "title": "pocket-vault: iCloud + Google Photos → a phone at home",
+  "locale": "en",
+  "output": "docs/diagrams/overview.html",
+  "quality_profile": "showcase"
+ },
+ "layout": {
+  "mode": "auto"
+ },
+ "components": [
+  {
+   "id": "icloud",
+   "type": "external",
+   "label": "iCloud",
+   "sublabel": "Photos · Drive · PIM data",
+   "tag": "paid today",
+   "explanation": "Read-only source. Reached through iCloud web APIs, so 'Access iCloud Data on the Web' must stay on and Advanced Data Protection off. Nothing is ever deleted or modified here."
+  },
+  {
+   "id": "gphotos",
+   "type": "external",
+   "label": "Google Photos",
+   "sublabel": "Takeout export",
+   "tag": "paid today",
+   "explanation": "The Photos Library API only returns app-created media since March 2025, so the library leaves via a one-time Takeout zip opened from Google's email link."
+  },
+  {
+   "id": "watchdog",
+   "type": "backend",
+   "label": "watchdog",
+   "sublabel": "runit loop · every 120 s",
+   "tag": "03:00 trigger",
+   "explanation": "Keeps the box alive (wake lock, sshd, Tailscale reconnect over adb loopback), resumes the first full syncs until done, and starts icloud-nightly once during hour 03."
+  },
+  {
+   "id": "nightly",
+   "type": "backend",
+   "label": "icloud-nightly",
+   "sublabel": "icloudpd → rclone → pyicloud",
+   "tag": "copy only · 3 steps",
+   "explanation": "Three independent steps, each logged as 'ok' or 'FAILED rc=N': 1) icloudpd downloads new photos (proot Ubuntu), 2) rclone copy of iCloud Drive with --backup-dir for overwritten versions, 3) icloud_export.py snapshots contacts, calendars, reminders and notes (14 daily snapshots kept)."
+  },
+  {
+   "id": "gimport",
+   "type": "backend",
+   "label": "gphotos-import",
+   "sublabel": "testzip · dates · SHA-256 dedupe"
+  },
+  {
+   "id": "backup",
+   "type": "database",
+   "label": "Backup/",
+   "sublabel": "shared storage on the phone",
+   "tag": "tier 1",
+   "explanation": "iCloud-Photos/YYYY/MM, iCloud-Drive (+ -archive/<date> for overwritten versions), iCloud-Data/<date> (14 daily snapshots), Google-Photos/YYYY/MM with _takeout/*.jsonl metadata."
+  },
+  {
+   "id": "dash",
+   "type": "backend",
+   "label": "backup-dash",
+   "sublabel": ":8099 · scanner + retry engine",
+   "tag": "tailnet only",
+   "explanation": "Python stdlib server. Parses job logs, rescans Backup/ every 10 min for a changelog, retries failed or missed nights (+10m, +30m, +2h, +6h; never on sign-in errors; never 02:30–04:30) and auto-starts the Takeout import."
+  },
+  {
+   "id": "app",
+   "type": "frontend",
+   "label": "Backup Status app",
+   "sublabel": "WebView → 127.0.0.1:8099"
+  },
+  {
+   "id": "s3",
+   "type": "cloud",
+   "label": "S3 Deep Archive",
+   "sublabel": "rclone crypt · append-only",
+   "tag": "tier 2 · planned",
+   "explanation": "Planned off-site copy: encrypted on the phone, uploaded with rclone copy (never sync) to a versioned bucket whose phone credentials have no DeleteObject. Index (SQLite + thumbnails) mirrored to S3 Standard."
+  }
+ ],
+ "boundaries": [
+  {
+   "kind": "region",
+   "label": "Phone at home · Termux",
+   "wraps": [
+    "watchdog",
+    "nightly",
+    "gimport",
+    "backup",
+    "dash",
+    "app"
+   ]
+  }
+ ],
+ "connections": [
+  {
+   "id": "wd-start",
+   "from": "watchdog",
+   "to": "nightly",
+   "label": "start 03:00",
+   "variant": "emphasis"
+  },
+  {
+   "id": "ic-read",
+   "from": "icloud",
+   "to": "nightly",
+   "label": "read only",
+   "variant": "security"
+  },
+  {
+   "id": "n-bk",
+   "from": "nightly",
+   "to": "backup",
+   "label": "copy new + changed",
+   "variant": "emphasis"
+  },
+  {
+   "id": "gp-gi",
+   "from": "gphotos",
+   "to": "gimport",
+   "label": "takeout-*.zip",
+   "variant": "dashed"
+  },
+  {
+   "id": "gi-bk",
+   "from": "gimport",
+   "to": "backup",
+   "label": "add, skip dupes"
+  },
+  {
+   "id": "dash-retry",
+   "from": "dash",
+   "to": "nightly",
+   "label": "retry failed night",
+   "variant": "dashed"
+  },
+  {
+   "id": "dash-gi",
+   "from": "dash",
+   "to": "gimport",
+   "label": "auto-start",
+   "variant": "dashed"
+  },
+  {
+   "id": "dash-scan",
+   "from": "dash",
+   "to": "backup",
+   "label": "scan + changelog"
+  },
+  {
+   "id": "app-dash",
+   "from": "app",
+   "to": "dash",
+   "label": "HTTP loopback"
+  },
+  {
+   "id": "bk-s3",
+   "from": "backup",
+   "to": "s3",
+   "label": "encrypted copy",
+   "variant": "dashed"
+  }
+ ],
+ "cards": [
+  {
+   "dot": "emerald",
+   "title": "Copy only",
+   "items": [
+    "Nothing deletes or edits data in iCloud or Google",
+    "Changed Drive files keep the old version",
+    "Takeout zips are never deleted"
+   ]
+  },
+  {
+   "dot": "amber",
+   "title": "Self-healing",
+   "items": [
+    "Failed / missed night: retry +10m, +30m, +2h, +6h",
+    "No retry on sign-in errors",
+    "One backup job at a time"
+   ]
+  },
+  {
+   "dot": "rose",
+   "title": "Trust boundary",
+   "items": [
+    "Dashboard answers loopback + tailnet only",
+    "POSTs need X-Backup-Dash: 1",
+    "Sign-ins always typed by the owner"
+   ]
+  },
+  {
+   "dot": "slate",
+   "title": "Cost",
+   "items": [
+    "Tier 1: $0 on a phone you own",
+    "Tier 2: ~$1 per TB-month (planned)"
+   ]
+  }
+ ]
+}

@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": { "title": "Tier 2 (planned): encrypted, append-only S3 archive + index", "locale": "en", "output": "docs/diagrams/tier2.html", "quality_profile": "showcase" },
+  "layout": { "mode": "auto" },
+  "components": [
+    { "id": "bk", "type": "database", "label": "Backup/", "sublabel": "originals on the phone", "tag": "source of truth" },
+    { "id": "idx", "type": "backend", "label": "index builder", "sublabel": "SQLite + 320 px thumbs / month" },
+    { "id": "up", "type": "backend", "label": "tier2-sync", "sublabel": "rclone copy, never sync", "tag": "after a good nightly" },
+    { "id": "crypt", "type": "security", "label": "rclone crypt", "sublabel": "names + contents encrypted", "tag": "key in your password manager" },
+    { "id": "iam", "type": "security", "label": "phone IAM user", "sublabel": "Put / Get / List / Restore", "tag": "no DeleteObject" },
+    { "id": "da", "type": "cloud", "label": "S3 DEEP_ARCHIVE", "sublabel": "data/ · versioned", "tag": "$0.00099 / GB-mo" },
+    { "id": "std", "type": "cloud", "label": "S3 STANDARD", "sublabel": "index/ catalog + thumbs", "tag": "browse without restore" },
+    { "id": "you", "type": "external", "label": "You, on any computer", "sublabel": "browse index, restore" }
+  ],
+  "boundaries": [
+    { "kind": "region", "label": "Phone at home", "wraps": ["bk", "idx", "up", "crypt"] },
+    { "kind": "region", "label": "AWS (your account)", "wraps": ["iam", "da", "std"] }
+  ],
+  "connections": [
+    { "id": "c1", "from": "bk", "to": "up", "label": "new files", "variant": "emphasis" },
+    { "id": "c2", "from": "bk", "to": "idx", "label": "metadata + thumbs" },
+    { "id": "c3", "from": "up", "to": "crypt", "label": "plaintext stays here", "variant": "security" },
+    { "id": "c4", "from": "idx", "to": "crypt", "label": "index files" },
+    { "id": "c5", "from": "crypt", "to": "iam", "label": "HTTPS, signed", "variant": "security" },
+    { "id": "c6", "from": "iam", "to": "da", "label": "PutObject (originals)", "variant": "emphasis" },
+    { "id": "c7", "from": "iam", "to": "std", "label": "PutObject (index)" },
+    { "id": "c8", "from": "you", "to": "std", "label": "browse", "variant": "dashed" },
+    { "id": "c9", "from": "you", "to": "da", "label": "Bulk restore 12–48 h", "variant": "dashed" }
+  ],
+  "cards": [
+    { "dot": "emerald", "title": "Verify", "items": ["Weekly rclone cryptcheck (no download)", "Quarterly restore drill of 5 random files"] },
+    { "dot": "rose", "title": "Blast radius", "items": ["A compromised phone can add, not delete", "AWS only ever sees ciphertext"] },
+    { "dot": "slate", "title": "Status", "items": ["Design only — not built yet", "See docs/tier2-s3.md"] }
+  ]
+}

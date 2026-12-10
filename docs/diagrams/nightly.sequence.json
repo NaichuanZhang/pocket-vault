@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": { "title": "One nightly run (03:00, copy only)", "locale": "en", "output": "docs/diagrams/nightly.html", "quality_profile": "showcase" },
+  "participants": [
+    { "id": "wd", "type": "backend", "label": "watchdog", "sublabel": "runit loop" },
+    { "id": "night", "type": "backend", "label": "icloud-nightly", "sublabel": "bash" },
+    { "id": "pd", "type": "backend", "label": "icloudpd", "sublabel": "proot Ubuntu" },
+    { "id": "rc", "type": "backend", "label": "rclone", "sublabel": "iCloud Drive" },
+    { "id": "px", "type": "backend", "label": "icloud_export.py", "sublabel": "pyicloud" },
+    { "id": "ic", "type": "external", "label": "iCloud", "sublabel": "read only" },
+    { "id": "bk", "type": "database", "label": "Backup/", "sublabel": "phone storage" },
+    { "id": "dash", "type": "backend", "label": "backup-dash", "sublabel": "retry engine" }
+  ],
+  "segments": [
+    { "from": 140, "to": 190, "label": "Trigger" },
+    { "from": 200, "to": 300, "label": "1 · Photos" },
+    { "from": 310, "to": 410, "label": "2 · Drive" },
+    { "from": 420, "to": 520, "label": "3 · Contacts, calendars, notes" },
+    { "from": 530, "to": 640, "label": "Judge + retry" }
+  ],
+  "messages": [
+    { "id": "m1", "from": "wd", "to": "night", "y": 160, "label": "hour 03, once a day", "variant": "emphasis" },
+    { "id": "m2", "from": "night", "to": "pd", "y": 215, "label": "--until-found 50", "variant": "default" },
+    { "id": "m3", "from": "pd", "to": "ic", "y": 240, "label": "list + download new", "variant": "security" },
+    { "id": "m4", "from": "pd", "to": "bk", "y": 268, "label": "iCloud-Photos/YYYY/MM", "variant": "default" },
+    { "id": "m5", "from": "pd", "to": "night", "y": 292, "label": "photos ok | FAILED", "variant": "return" },
+    { "id": "m6", "from": "night", "to": "rc", "y": 325, "label": "drive-sync once", "variant": "default" },
+    { "id": "m7", "from": "rc", "to": "ic", "y": 350, "label": "copy (never sync)", "variant": "security" },
+    { "id": "m8", "from": "rc", "to": "bk", "y": 378, "label": "old versions → -archive/DATE", "variant": "default" },
+    { "id": "m9", "from": "rc", "to": "night", "y": 402, "label": "drive ok | FAILED", "variant": "return" },
+    { "id": "m10", "from": "night", "to": "px", "y": 435, "label": "export", "variant": "default" },
+    { "id": "m11", "from": "px", "to": "ic", "y": 460, "label": "read PIM (retry if indexing)", "variant": "security" },
+    { "id": "m12", "from": "px", "to": "bk", "y": 488, "label": "iCloud-Data/DATE (keep 14)", "variant": "default" },
+    { "id": "m13", "from": "px", "to": "night", "y": 512, "label": "data ok | FAILED", "variant": "return" },
+    { "id": "m14", "from": "night", "to": "dash", "y": 548, "label": "nightly.log step lines", "variant": "dashed" },
+    { "id": "m15", "from": "dash", "to": "night", "y": 600, "label": "re-run on failure / missed night", "variant": "dashed", "note": "+10m, +30m, +2h, +6h · not 02:30–04:30 · never on sign-in errors" }
+  ],
+  "activations": [
+    { "participant": "night", "from": 155, "to": 555, "type": "backend" },
+    { "participant": "pd", "from": 210, "to": 298, "type": "backend" },
+    { "participant": "rc", "from": 320, "to": 408, "type": "backend" },
+    { "participant": "px", "from": 430, "to": 518, "type": "backend" }
+  ],
+  "cards": [
+    { "dot": "emerald", "title": "Independent steps", "items": ["A failed photo step does not stop Drive or data", "Each step prints 'ok' or 'FAILED rc=N'"] },
+    { "dot": "rose", "title": "Never writes to iCloud", "items": ["icloudpd skips files already saved", "rclone copy, not sync; changed files are archived"] },
+    { "dot": "amber", "title": "Who decides success", "items": ["backup-dash parses the step lines", "The nightly-last-ok marker only means 'ran today'"] }
+  ]
+}

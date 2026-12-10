@@ -90,8 +90,16 @@ These are product guarantees. A change that weakens any of them needs an explici
 - Keep commits small, with an imperative subject (`gphotos-import: handle (n) sidecars`).
 - Commit under a privacy-preserving identity, e.g. your GitHub `noreply` address. Don't use a personal email.
 - When behaviour changes, update the matching doc in the same commit: `docs/architecture.md` (diagrams and the
-  file layout), `docs/operations.md` or `README.md`. Mermaid diagrams must render; check them on GitHub or with
-  `npx @mermaid-js/mermaid-cli`.
+  file layout), `docs/operations.md` or `README.md`.
+- **Diagrams** are made with [archify](https://github.com/tt-a1i/archify), not Mermaid. Edit the spec
+  `docs/diagrams/<name>.<type>.json`, then regenerate the HTML and the SVG and commit all three:
+  `node <archify>/archify/bin/archify.mjs finalize <type> docs/diagrams/<name>.<type>.json docs/diagrams/<name>.html --quality showcase --json`
+  then `node <archify>/archify/bin/export-svg.mjs docs/diagrams/<name>.html docs/diagrams/<name>.svg dark`.
+  Set `ARCHIFY_CHROME` if Chrome isn't found. The delivery receipts contain absolute local paths, so they are
+  gitignored and must never be committed. Look at the SVG before committing.
+- **Charts**: `docs/cost_10yr.py` and `docs/price_chart.py` write `docs/img/*.png`. Keep the validated colour order
+  (blue `#338ced`, orange `#e76624`, green `#00a888`, amber `#d28e05` on `#191919`), and print the assumptions on
+  the chart itself.
 - Tier 2 is a **design** until it ships. Don't describe it as working in the README.
 
 ## Testing on a real phone

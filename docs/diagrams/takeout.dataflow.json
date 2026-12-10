@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "diagram_type": "dataflow",
+  "meta": { "title": "Google Photos Takeout → phone (gphotos-import)", "locale": "en", "output": "docs/diagrams/takeout.html", "quality_profile": "showcase" },
+  "stages": [ { "label": "Google" }, { "label": "Phone downloads" }, { "label": "Check + match" }, { "label": "Dedupe" }, { "label": "Saved" } ],
+  "nodes": [
+    { "id": "takeout", "type": "external", "label": "Takeout", "sublabel": "Photos only · .zip", "stage": 0, "tag": "7-day link" },
+    { "id": "zip", "type": "database", "label": "Download/", "sublabel": "takeout-*.zip", "stage": 1, "tag": "kept" },
+    { "id": "test", "type": "security", "label": "testzip()", "sublabel": "stable 120 s, no .part", "stage": 2 },
+    { "id": "meta", "type": "backend", "label": "Sidecar match", "sublabel": "taken time · GPS · album", "stage": 2 },
+    { "id": "hash", "type": "backend", "label": "SHA-256", "sublabel": "per media file", "stage": 3 },
+    { "id": "icache", "type": "database", "label": "iCloud hashes", "sublabel": "icloud-sha256.json", "stage": 3 },
+    { "id": "out", "type": "database", "label": "Google-Photos/", "sublabel": "YYYY/MM · mtime fixed", "stage": 4, "tag": "add only" },
+    { "id": "log", "type": "database", "label": "_takeout/*.jsonl", "sublabel": "every item + dup_of", "stage": 4 }
+  ],
+  "flows": [
+    { "id": "f1", "from": "takeout", "to": "zip", "label": "Firefox download", "variant": "dashed" },
+    { "id": "f2", "from": "zip", "to": "test", "label": "finished zip", "variant": "emphasis" },
+    { "id": "f3", "from": "test", "to": "meta", "label": "entries" },
+    { "id": "f4", "from": "meta", "to": "hash", "label": "media + date", "variant": "emphasis" },
+    { "id": "f5", "from": "icache", "to": "hash", "label": "known hashes" },
+    { "id": "f6", "from": "hash", "to": "out", "label": "new file", "variant": "emphasis" },
+    { "id": "f7", "from": "hash", "to": "log", "label": "record (dupes too)" }
+  ],
+  "cards": [
+    { "dot": "amber", "title": "Why Takeout", "items": ["Since Mar 2025 the Photos API only lists app-created media", "Takeout is the only full export with metadata"] },
+    { "dot": "emerald", "title": "Never destructive", "items": ["Zips are never deleted", "Only adds files; -gpN suffix on name clash", "iCloud-Photos/ is read, never written"] },
+    { "dot": "rose", "title": "Corrupt part", "items": ["testzip() failure marks the zip failed", "No auto retry: download that part again"] }
+  ]
+}

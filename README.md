@@ -23,35 +23,18 @@ plain English, what ran, what failed and what changed, and it retries failed nig
 | **+ tier 2, S3 Deep Archive** | **~$0.05/mo** | $0.00099/GB-mo; restores take 12–48 h and cost money |
 
 Once the phone (plus S3) holds a verified copy, the cloud services only need to hold *recent* photos, which fits in
-the free tiers (iCloud 5 GB, Google 15 GB). See [docs/cost.md](docs/cost.md) for the full comparison and chart.
+the free tiers (iCloud 5 GB, Google 15 GB).
+
+<p align="center"><img src="docs/img/cost-10yr.png" alt="10-year cumulative cost: keep both $586, iCloud+ only $347, pocket-vault $78" width="100%"></p>
+
+The $78 over ten years is mostly the phone's electricity. Assumptions and the cost by library size are in
+[docs/cost.md](docs/cost.md).
 
 ## How it works
 
-```mermaid
-flowchart LR
-  subgraph cloud["Cloud (paid today)"]
-    IC["iCloud<br/>Photos · Drive · Contacts<br/>Calendar · Reminders · Notes"]
-    GP["Google Photos"]
-  end
-  subgraph phone["Phone at home · Termux"]
-    direction TB
-    WD["watchdog<br/>(runit, every 2 min)"] -->|"03:00 daily"| NI["icloud-nightly"]
-    NI --> P1["icloudpd<br/>(photos)"]
-    NI --> P2["rclone copy<br/>(iCloud Drive)"]
-    NI --> P3["icloud_export.py<br/>(pyicloud data)"]
-    GI["gphotos-import<br/>(Takeout zips)"]
-    BD["backup-dash<br/>:8099 · retry engine"]
-    BK[("Backup/<br/>iCloud-Photos · iCloud-Drive<br/>iCloud-Data · Google-Photos")]
-    P1 & P2 & P3 & GI --> BK
-    BD -. "reads logs, scans" .-> BK
-    BD -->|"retry / start"| NI
-    BD -->|"auto-start"| GI
-    APP["Backup Status app<br/>(WebView)"] --> BD
-  end
-  IC -->|"copy only, never deletes"| P1 & P2 & P3
-  GP -->|"Takeout zip via email link"| GI
-  BK -. "tier 2 (planned): rclone crypt, append-only" .-> S3[("S3 Glacier Deep Archive<br/>+ index in S3 Standard")]
-```
+<p align="center"><a href="docs/diagrams/overview.html"><img src="docs/diagrams/overview.svg" alt="pocket-vault architecture overview" width="100%"></a></p>
+
+<sub>Made with [archify](https://github.com/tt-a1i/archify) from [`overview` spec](docs/diagrams/) · download the `.html` for the interactive version (search, trace, explanations).</sub>
 
 More diagrams (nightly sequence, retry state machine, Takeout import, tier 2, file layout):
 **[docs/architecture.md](docs/architecture.md)**.

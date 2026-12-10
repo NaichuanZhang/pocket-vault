@@ -11,3 +11,9 @@ android/sdk/
 __pycache__/
 *.pyc
 .private-patterns
+
+# archify delivery receipts (contain absolute local paths)
+docs/diagrams/*.finalize*.json
+docs/diagrams/*.browser-check.json
+docs/diagrams/*.delivery.json
+docs/diagrams/review-*/

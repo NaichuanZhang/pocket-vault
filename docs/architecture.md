@@ -7,41 +7,9 @@ scheduling is done by the watchdog loop and the dashboard's retry engine.
 
 ## 1. Components
 
-```mermaid
-flowchart TB
-  subgraph boot["Boot"]
-    TB["Termux:Boot<br/>~/.termux/boot/start-server"] -->|"wake lock,<br/>start runit"| RS["runsvdir"]
-  end
-  RS --> WD["watchdog (runit)<br/>loop every 120 s"]
-  RS --> BD["backup-dash (runit)<br/>HTTP :8099 + threads"]
-  RS --> SSH["sshd :8022"]
+<p align="center"><a href="diagrams/overview.html"><img src="diagrams/overview.svg" alt="Components" width="100%"></a></p>
 
-  WD -->|"re-take wake lock,<br/>restart sshd"| SSH
-  WD -->|"reconnect VPN via adb loopback"| TS["Tailscale app"]
-  WD -->|"until first full pass done"| IS["icloud-sync start"]
-  WD -->|"until first full pass done"| DS["drive-sync start"]
-  WD -->|"hour 03, once a day"| NI["icloud-nightly"]
-
-  subgraph ub["proot Ubuntu"]
-    ICPD["icloudpd"]
-    PYI["pyicloud → icloud_export.py"]
-  end
-  NI -->|"1"| ICPD
-  NI -->|"2 · drive-sync once"| RC["rclone copy icloud:"]
-  NI -->|"3"| PYI
-  IS --> ICPD
-
-  subgraph bdt["backup-dash threads"]
-    SC["scanner (600 s)<br/>manifest + changelog"]
-    RT["retry loop (60 s)"]
-    HTTP["HTTP API + UI"]
-  end
-  BD --- SC & RT & HTTP
-  RT -->|"failed / missed night"| NI
-  RT -->|"finished takeout-*.zip"| GI["gphotos-import run"]
-  APP["Backup Status app"] -->|"http://127.0.0.1:8099"| HTTP
-  LAP["Laptop on tailnet"] -->|"http://&lt;tailnet-ip&gt;:8099"| HTTP
-```
+<sub>Made with [archify](https://github.com/tt-a1i/archify) from [`overview` spec](diagrams/) · download the `.html` for the interactive version (search, trace, explanations).</sub>
 
 | Component | Runs as | Writes |
 |---|---|---|
@@ -54,27 +22,9 @@ flowchart TB
 
 ## 2. The nightly run
 
-```mermaid
-sequenceDiagram
-  autonumber
-  participant W as watchdog
-  participant N as icloud-nightly
-  participant P as icloudpd (proot)
-  participant R as rclone
-  participant X as icloud_export.py (proot)
-  participant D as backup-dash
-  W->>W: hour == 03 and nightly-started != today
-  W->>N: nohup icloud-nightly
-  N->>P: --until-found 50 (stop after 50 already-saved items)
-  P-->>N: photos ok / FAILED rc=N
-  N->>R: copy icloud: → iCloud-Drive/ --backup-dir iCloud-Drive-archive/DATE
-  R-->>N: drive ok / FAILED
-  N->>X: contacts, calendars, reminders, notes → iCloud-Data/DATE/
-  X-->>N: data ok / FAILED (keeps the 14 newest snapshots)
-  N->>N: "=== nightly end" in nightly.log
-  D->>D: parse nightly.log: per-step status, counts, sign-in errors
-  D->>D: night failed or missed → schedule retry
-```
+<p align="center"><a href="diagrams/nightly.html"><img src="diagrams/nightly.svg" alt="Nightly run sequence" width="100%"></a></p>
+
+<sub>Made with [archify](https://github.com/tt-a1i/archify) from [`nightly` spec](diagrams/) · download the `.html` for the interactive version (search, trace, explanations).</sub>
 
 Each step is independent: a failed photo step does not stop the Drive step. The dashboard decides
 "succeeded" from the per-step `ok` / `FAILED` lines, not from the `nightly-last-ok` marker (that marker
@@ -84,20 +34,9 @@ only means "ran today").
 
 Runs inside `backup-dash` every 60 s. State: `~/.backup-dash/retry.json`.
 
-```mermaid
-stateDiagram-v2
-  [*] --> Healthy
-  Healthy --> Incident: night FAILED, or 03:00 slot missed (+90 min grace)
-  Incident --> Waiting: schedule attempt n at +10m, +30m, +2h, +6h
-  Waiting --> Running: time reached and outside 02:30–04:30 and no backup job active
-  Running --> Healthy: all steps ok
-  Running --> Waiting: failed, attempts left
-  Running --> GaveUp: failed after attempt 4
-  Incident --> Blocked: failure is a sign-in error (re-auth needed)
-  Blocked --> Healthy: user signs in, taps "Retry backup now", run ok
-  GaveUp --> Healthy: next nightly ok, or manual run ok
-  Healthy --> Running: manual "Retry backup now"
-```
+<p align="center"><a href="diagrams/retry.html"><img src="diagrams/retry.svg" alt="Retry engine lifecycle" width="100%"></a></p>
+
+<sub>Made with [archify](https://github.com/tt-a1i/archify) from [`retry` spec](diagrams/) · download the `.html` for the interactive version (search, trace, explanations).</sub>
 
 - **No retry on sign-in errors.** Retrying can't fix an expired Apple session, and repeated failed
   sign-ins can make Apple lock the account. The UI tells you which `*-login` command to run.
@@ -110,35 +49,18 @@ stateDiagram-v2
 
 ## 4. Google Photos import
 
-```mermaid
-flowchart LR
-  A["takeout.google.com<br/>Photos only, .zip, email link"] --> B["Download link opened<br/>in Firefox on the phone"]
-  B --> C{"Download/takeout-*.zip<br/>no .part file and<br/>size stable 120 s?"}
-  C -- no --> C
-  C -- yes --> D["zipfile.testzip()"]
-  D -- corrupt --> F["state: failed<br/>(no auto retry, re-download)"]
-  D -- ok --> E["for each media entry"]
-  E --> G["find JSON sidecar<br/>(.supplemental-metadata, truncated<br/>names, (n) and -edited variants)"]
-  G --> H["taken time: photoTakenTime →<br/>creationTime → date in filename →<br/>zip entry date"]
-  H --> I{"sha256 already in<br/>iCloud-Photos/ or an<br/>earlier zip?"}
-  I -- yes --> J["record only<br/>(dup_icloud / dup_takeout)"]
-  I -- no --> K["Google-Photos/YYYY/MM/name<br/>(-gpN on collision),<br/>mtime = taken time"]
-  J & K --> L["_takeout/&lt;zip&gt;.jsonl<br/>(time, GPS, albums, people,<br/>sha256, duplicate-of)"]
-```
+<p align="center"><a href="diagrams/takeout.html"><img src="diagrams/takeout.svg" alt="Google Takeout import data flow" width="100%"></a></p>
+
+<sub>Made with [archify](https://github.com/tt-a1i/archify) from [`takeout` spec](diagrams/) · download the `.html` for the interactive version (search, trace, explanations).</sub>
 
 The iCloud hash index is cached in `~/.backup-dash/icloud-sha256.json`, keyed by path, size and mtime, so
 only new iCloud files get hashed again. Why Takeout and not an API: see [google-takeout.md](google-takeout.md).
 
 ## 5. Tier 2 (planned)
 
-```mermaid
-flowchart LR
-  BK[("phone Backup/")] -->|"rclone copy (never sync)<br/>after a successful nightly"| CR["rclone crypt<br/>(names + contents encrypted on the phone)"]
-  CR --> DA[("S3 · DEEP_ARCHIVE<br/>versioned bucket")]
-  IX["index builder<br/>SQLite metadata +<br/>320 px thumbs per month"] --> CR2["rclone crypt"] --> ST[("S3 · STANDARD<br/>index/ (browsable without a restore)")]
-  BK --> IX
-  IAM["IAM user on the phone:<br/>PutObject/List/Get only,<br/>no DeleteObject"] -.-> DA & ST
-```
+<p align="center"><a href="diagrams/tier2.html"><img src="diagrams/tier2.svg" alt="Tier 2 S3 archive design" width="100%"></a></p>
+
+<sub>Made with [archify](https://github.com/tt-a1i/archify) from [`tier2` spec](diagrams/) · download the `.html` for the interactive version (search, trace, explanations).</sub>
 
 Details, IAM policy and cost: [tier2-s3.md](tier2-s3.md).
 
