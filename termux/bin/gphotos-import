@@ -4,6 +4,7 @@
   gphotos-import scan            list takeout zips found and their state
   gphotos-import run [zip...]    import the given zips (default: every finished, not-yet-imported one)
   gphotos-import status          JSON state (what backup-dash shows)
+  gphotos-import fixdates        re-match sidecars across all zips; move items into their real YYYY/MM
 
 Safety:
   * never deletes or changes anything in iCloud, Google, the zips, or iCloud-Photos/
@@ -147,6 +148,69 @@ def sidecar_for(name, jsons):
     return None
 
 
+VIDEO = {".mov", ".mp4", ".m4v"}
+PHOTO_EXTS = (".HEIC", ".heic", ".JPG", ".jpg", ".JPEG", ".jpeg", ".PNG", ".png")
+
+
+class SidecarIndex:
+    """JSON sidecars of every Takeout zip, by folder. Google splits an export across zips without keeping a photo
+    and its .json in the same part, so a sidecar has to be looked up in all of them."""
+
+    def __init__(self, zips):
+        self.where, self.open = {}, {}
+        for zp in zips:
+            try:
+                z = zipfile.ZipFile(zp)
+            except Exception:
+                continue
+            self.open[zp] = z
+            for n in z.namelist():
+                if n.lower().endswith(".json"):
+                    d, b = os.path.split(n)
+                    self.where.setdefault(d, {}).setdefault(b, zp)
+
+    def lookup(self, path):
+        """meta dict for the media file at `path` inside the zip ({} if none). Live-photo videos share their photo's."""
+        d, n = os.path.split(path)
+        names = self.where.get(d, {})
+        j = sidecar_for(n, names)
+        b, e = os.path.splitext(n)
+        if not j and e.lower() in VIDEO:
+            for pe in PHOTO_EXTS:
+                j = sidecar_for(b + pe, names)
+                if j:
+                    break
+        if not j:
+            return {}
+        try:
+            return json.loads(self.open[names[j]].read(os.path.join(d, j)).decode("utf-8", "replace"))
+        except Exception:
+            return {}
+
+    def close(self):
+        for z in self.open.values():
+            z.close()
+
+
+def taken_ts(meta, name, info=None):
+    for k in ("photoTakenTime", "creationTime"):
+        try:
+            return int(meta[k]["timestamp"])
+        except Exception:
+            pass
+    ts = ts_from_name(name)
+    if ts is None and info is not None:
+        ts = int(datetime(*info.date_time).replace(tzinfo=timezone.utc).timestamp())
+    return ts
+
+
+def meta_fields(meta):
+    geo = meta.get("geoData", {}) or {}
+    return {"title": meta.get("title"), "description": meta.get("description") or None,
+            "geo": {k: geo.get(k) for k in ("latitude", "longitude")} if geo.get("latitude") else None,
+            "people": [p.get("name") for p in meta.get("people", [])] or None, "has_meta": bool(meta)}
+
+
 FNAME_DT = re.compile(r"(20\d\d|19\d\d)[-_]?(0[1-9]|1[0-2])[-_]?([0-2]\d|3[01])[-_ T]?([01]\d|2[0-3])?[-_.]?([0-5]\d)?[-_.]?([0-5]\d)?")
 
 
@@ -179,7 +243,7 @@ def previously_saved():
     return seen
 
 
-def import_zip(zp, ic, log, seen):
+def import_zip(zp, ic, log, seen, index):
     zname = os.path.basename(zp)
     res = {"zip": zp, "size": os.path.getsize(zp), "started": now(), "status": "importing",
            "media": 0, "imported": 0, "imported_bytes": 0, "dup_icloud": 0, "dup_icloud_bytes": 0,
@@ -200,33 +264,16 @@ def import_zip(zp, ic, log, seen):
         try:
             with open(mpath, "a") as mf:
                 for d, items in sorted(by_dir.items()):
-                    jsons = {os.path.basename(i.filename) for i in items if i.filename.lower().endswith(".json")}
                     album = os.path.basename(d)
                     for i in items:
                         n = os.path.basename(i.filename)
                         if os.path.splitext(n)[1].lower() not in MEDIA:
                             continue
                         res["media"] += 1
-                        meta = {}
-                        j = sidecar_for(n, jsons)
-                        if j:
-                            try:
-                                meta = json.loads(z.read(os.path.join(d, j)).decode("utf-8", "replace"))
-                            except Exception:
-                                meta = {}
+                        meta = index.lookup(i.filename)
                         if not meta:
                             res["no_metadata"] += 1
-                        ts = None
-                        for k in ("photoTakenTime", "creationTime"):
-                            try:
-                                ts = int(meta[k]["timestamp"]); break
-                            except Exception:
-                                pass
-                        if ts is None:
-                            ts = ts_from_name(n)
-                        if ts is None:
-                            dt = i.date_time
-                            ts = int(datetime(*dt).replace(tzinfo=timezone.utc).timestamp())
+                        ts = taken_ts(meta, n, i)
                         # stream to temp file + hash
                         tp = os.path.join(tmpdir, "x")
                         h = hashlib.sha256()
@@ -238,11 +285,8 @@ def import_zip(zp, ic, log, seen):
                                 h.update(b); dst.write(b)
                         sha = h.hexdigest()
                         rec = {"file": i.filename, "sha256": sha, "bytes": i.file_size,
-                               "taken": datetime.fromtimestamp(ts, timezone.utc).isoformat(),
-                               "album": album, "title": meta.get("title"), "description": meta.get("description") or None,
-                               "geo": {k: meta.get("geoData", {}).get(k) for k in ("latitude", "longitude")}
-                               if meta.get("geoData", {}).get("latitude") else None,
-                               "people": [p.get("name") for p in meta.get("people", [])] or None}
+                               "taken": datetime.fromtimestamp(ts, timezone.utc).isoformat(), "album": album}
+                        rec.update(meta_fields(meta))
                         if sha in ic:
                             res["dup_icloud"] += 1; res["dup_icloud_bytes"] += i.file_size
                             rec["duplicate_of"] = ic[sha]; os.remove(tp)
@@ -272,6 +316,77 @@ def import_zip(zp, ic, log, seen):
     return res
 
 
+def month_dir(ts):
+    t = datetime.fromtimestamp(ts, timezone.utc)
+    return os.path.join(DEST, "%04d" % t.year, "%02d" % t.month)
+
+
+def fix_dates(log):
+    """Re-read sidecars across ALL zips for items imported without metadata; move each into its real YYYY/MM and fix
+    its mtime. Only touches files this tool created under Google-Photos/."""
+    index = SidecarIndex(find_zips())
+    try:
+        files = sorted(f for f in os.listdir(META) if f.endswith(".jsonl"))
+    except OSError:
+        return {}
+    data = {f: [json.loads(l) for l in open(os.path.join(META, f)) if l.strip()] for f in files}
+    moved, fixed, still = {}, 0, 0
+    for f, recs in data.items():
+        for r in recs:
+            if r.get("has_meta") or (r.get("has_meta") is None and r.get("title") is not None):
+                continue
+            meta = index.lookup(r["file"])
+            if not meta:
+                still += 1
+                continue
+            ts = taken_ts(meta, os.path.basename(r["file"])) or None
+            r.update(meta_fields(meta))
+            if ts is not None:
+                r["taken"] = datetime.fromtimestamp(ts, timezone.utc).isoformat()
+            r["fixed_at"] = now()
+            fixed += 1
+            src = os.path.join(BACKUP, r["saved_as"]) if r.get("saved_as") else None
+            if ts is None or not src or not os.path.exists(src):
+                continue
+            out_dir = month_dir(ts)
+            if os.path.dirname(src) != out_dir:
+                os.makedirs(out_dir, exist_ok=True)
+                n = os.path.basename(src)
+                dest, k = os.path.join(out_dir, n), 1
+                while os.path.exists(dest):
+                    b, e = os.path.splitext(n)
+                    dest = os.path.join(out_dir, "%s-gp%d%s" % (b, k, e)); k += 1
+                os.rename(src, dest)
+                moved[r["saved_as"]] = os.path.relpath(dest, BACKUP)
+                r["saved_as"] = moved[r["saved_as"]]
+            os.utime(os.path.join(BACKUP, r["saved_as"]), (ts, ts))
+    index.close()
+    st = load_state()
+    for f, recs in data.items():
+        for r in recs:                       # duplicates point at the file they duplicate: follow any move
+            if r.get("duplicate_of") in moved:
+                r["duplicate_of"] = moved[r["duplicate_of"]]
+        tmp = os.path.join(META, f + ".tmp")
+        with open(tmp, "w") as fh:
+            for r in recs:
+                fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+        os.replace(tmp, os.path.join(META, f))
+        for zp, z in st.get("zips", {}).items():
+            if os.path.basename(zp)[:-4] + ".jsonl" == f and isinstance(z, dict) and "media" in z:
+                z["no_metadata"] = sum(1 for r in recs if not r.get("has_meta", r.get("title") is not None))
+    save_state(st)
+    # drop month folders the moves emptied (only empty dirs under Google-Photos/, never files)
+    for root, dirs, fs in os.walk(DEST, topdown=False):
+        if root != DEST and not fs and not dirs and not os.path.basename(root).startswith("_"):
+            try:
+                os.rmdir(root)
+            except OSError:
+                pass
+    res = {"fixed": fixed, "moved": len(moved), "still_without_metadata": still}
+    log("fixdates: %s" % json.dumps(res))
+    return res
+
+
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
     st = load_state()
@@ -295,14 +410,21 @@ def main():
             st["zips"][z] = {"status": "importing", "started": now()}
             save_state(st)
             try:
-                r = import_zip(z, ic, log, previously_saved())
+                index = SidecarIndex(sorted(set(find_zips()) | {z}))
+                try:
+                    r = import_zip(z, ic, log, previously_saved(), index)
+                finally:
+                    index.close()
             except Exception as e:
                 r = {"zip": z, "status": "failed", "error": str(e)[:500], "finished": now()}
             st["zips"][z] = r
             st["last_run"] = now()
             save_state(st)
             log("%s: %s" % (os.path.basename(z), json.dumps({k: v for k, v in r.items() if k != "errors"})))
+        fix_dates(log)   # a later part may hold sidecars for photos in an earlier one
         return
+    if cmd == "fixdates":
+        fix_dates(log); return
     print(__doc__); sys.exit(2)
 
 

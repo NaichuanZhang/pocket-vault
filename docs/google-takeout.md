@@ -26,6 +26,11 @@ You can also run it by hand: `gphotos-import scan`, `gphotos-import run [zip…]
 - Matches each photo to its JSON sidecar. Google truncates the names (`IMG_1.jpg.supplemental-metad.json`),
   writes `(1)` duplicates as `IMG(1).jpg` → `IMG.jpg(1).json`, and gives `-edited` copies the original's
   sidecar. All of these are handled.
+- Looks the sidecar up in **every** part of the export. Google often puts a photo in one zip and its `.json` in
+  another (in a real 2-part, 15 GB export that was 3,303 of 7,831 items). Live Photo videos (`IMG_1234.MOV`) have no
+  `.json` of their own and take their photo's. After each run, `gphotos-import fixdates` re-checks every item
+  imported without metadata, using all the zips now present, and moves it into its real `YYYY/MM`. You can also
+  run it by hand.
 - Sets the **taken time** from `photoTakenTime`, then `creationTime`, then a date in the filename
   (`IMG_20190704_…`, `PXL_…`, `Screenshot_…`), then the zip entry date. The file is saved to
   `Google-Photos/YYYY/MM/` with that time as its mtime, so galleries sort it correctly.

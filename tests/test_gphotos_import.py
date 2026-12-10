@@ -54,6 +54,33 @@ class GPhotosImport(unittest.TestCase):
         self.run_tool("run")
         self.assertEqual(before, sorted(p for p in gp.rglob("*") if p.is_file()))
 
+    def test_sidecar_in_other_zip_and_live_photo(self):
+        """Google puts a photo and its .json in different parts; Live Photo videos have no .json of their own."""
+        base = "Takeout/Google Photos/Photos from 2018/"
+        z2 = self.dl / "takeout-20261210T000000Z-002.zip"
+        with zipfile.ZipFile(z2, "w") as zf:
+            zf.writestr(base + "DSC_1.JPG.supplemental-metadata.json", side(1530000000))  # 2018-06, photo is in zip 3
+            zf.writestr(base + "IMG_9.HEIC", b"live-still")
+            zf.writestr(base + "IMG_9.HEIC.supplemental-metadata.json", side(1520000000))  # 2018-03
+            zf.writestr(base + "IMG_9.MOV", b"live-motion")
+        z3 = self.dl / "takeout-20261210T000000Z-003.zip"
+        with zipfile.ZipFile(z3, "w") as zf:
+            zf.writestr(base + "DSC_1.JPG", b"dsc-one")
+        for z in (z2, z3):
+            os.utime(z, (0, 0))
+        # import zip 3 alone first (its sidecar arrives later), then zip 2: the run must fix it up
+        self.run_tool("run", str(z3))
+        gp = self.backup / "Google-Photos"
+        self.assertTrue(list(gp.rglob("DSC_1.JPG")))
+        self.run_tool("run", str(z2))
+        self.assertEqual((gp / "2018" / "06" / "DSC_1.JPG").read_bytes(), b"dsc-one")
+        self.assertEqual(os.path.getmtime(gp / "2018" / "06" / "DSC_1.JPG"), 1530000000)
+        self.assertTrue((gp / "2018" / "03" / "IMG_9.MOV").exists(), "live video takes its photo's date")
+        recs = [json.loads(l) for f in (gp / "_takeout").glob("*.jsonl") for l in f.read_text().splitlines() if l]
+        dsc = [r for r in recs if r["file"].endswith("DSC_1.JPG")][0]
+        self.assertTrue(dsc["has_meta"])
+        self.assertEqual(dsc["saved_as"], "Google-Photos/2018/06/DSC_1.JPG")
+
 
 if __name__ == "__main__":
     unittest.main()
