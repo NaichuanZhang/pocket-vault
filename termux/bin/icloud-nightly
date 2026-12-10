@@ -1,0 +1,21 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Nightly copy-only refresh of everything reachable in iCloud. Never deletes from iCloud.
+. "$HOME/bin/icloud-common.sh"
+N=$STATE/logs/nightly.log; TODAY=$(date +%F)
+exec >> "$N" 2>&1
+echo "=== $(date '+%F %T') nightly start"
+termux-wake-lock
+# 1. Photos (new items only; icloudpd skips existing files)
+run_icloudpd --folder-structure '{:%Y/%m}' --no-progress-bar --log-level info --until-found 50 \
+  && echo "photos ok" || echo "photos FAILED rc=$?"
+# 2. iCloud Drive (copy; changed files' old versions go to the archive dir)
+"$HOME/bin/drive-sync" once && echo "drive ok" || echo "drive FAILED rc=$?"
+# 3. Contacts / Calendar / Reminders / Notes snapshot (keep 14 daily snapshots)
+OUT=$BACKUP_ROOT/iCloud-Data
+proot-distro login ubuntu --bind "$STATE/pyicloud-session:/session" --bind "$OUT:/out" --bind "$HOME/bin:/scripts" -- \
+  /opt/pyicloud/bin/python /scripts/icloud_export.py "$APPLE_ID" /session "/out/$TODAY" \
+  && echo "data ok" || echo "data FAILED rc=$?"
+ls -1d "$OUT"/20??-??-?? 2>/dev/null | sort | head -n -14 | while read -r old; do rm -rf "$old"; done
+# Marker = "nightly ran today" (the dashboard derives real success from the step lines above).
+echo "$TODAY" > "$STATE/nightly-last-ok"
+echo "=== $(date '+%F %T') nightly end"

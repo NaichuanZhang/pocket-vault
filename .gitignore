@@ -1,0 +1,13 @@
+# never commit sign-ins, keys or backup data
+*.jks
+keystore.pass
+rclone.conf
+config.env
+cookies/
+*-session/
+android/out/
+android/obj/
+android/sdk/
+__pycache__/
+*.pyc
+.private-patterns

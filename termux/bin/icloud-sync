@@ -1,0 +1,26 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# icloud-sync start|stop|status|log|once   - COPY mode: never deletes anything in iCloud.
+. "$HOME/bin/icloud-common.sh"
+PID=$STATE/sync.pid
+running() { [ -f "$PID" ] && kill -0 "$(cat "$PID")" 2>/dev/null; }
+case "${1:-status}" in
+  start)
+    running && { echo "already running (pid $(cat "$PID"))"; exit 0; }
+    [ -n "${APPLE_ID:-}" ] || { echo "not logged in; run: ssh -t phone icloud-login"; exit 1; }
+    termux-wake-lock
+    nohup bash -c ". $HOME/bin/icloud-common.sh; run_icloudpd \
+        --folder-structure '{:%Y/%m}' --no-progress-bar \
+        --threads-num 4 --log-level info" >> "$LOG/sync.log" 2>&1 &
+    echo $! > "$PID"; echo "started (pid $!), log: $LOG/sync.log" ;;
+  once) run_icloudpd --folder-structure '{:%Y/%m}' --no-progress-bar --log-level info ;;
+  stop) running && { pkill -P "$(cat "$PID")"; kill "$(cat "$PID")"; echo stopped; } || echo "not running" ;;
+  log) tail -n "${2:-30}" "$LOG/sync.log" ;;
+  status)
+    running && echo "state:   RUNNING (pid $(cat "$PID"))" || echo "state:   idle"
+    echo "account: ${APPLE_ID:-<not logged in>} (domain $DOMAIN)"
+    n=$(find "$PHOTOS" -type f ! -name '.*' 2>/dev/null | wc -l)
+    echo "files:   $n   size: $(du -sh "$PHOTOS" 2>/dev/null | cut -f1)   free: $(df -h "$PHOTOS" | awk 'NR==2{print $4}')"
+    echo "photos:  $(find "$PHOTOS" -type f \( -iname '*.heic' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' -o -iname '*.dng' \) | wc -l)   videos: $(find "$PHOTOS" -type f \( -iname '*.mov' -o -iname '*.mp4' \) | wc -l)"
+    echo "last:    $(grep -v '^$' "$LOG/sync.log" 2>/dev/null | tail -1 | cut -c1-150)" ;;
+  *) echo "usage: icloud-sync start|stop|status|log [n]|once"; exit 2 ;;
+esac

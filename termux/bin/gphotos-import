@@ -1,0 +1,310 @@
+#!/data/data/com.termux/files/usr/bin/python3
+"""gphotos-import: unpack Google Takeout (Google Photos) zips into Backup/Google-Photos/.
+
+  gphotos-import scan            list takeout zips found and their state
+  gphotos-import run [zip...]    import the given zips (default: every finished, not-yet-imported one)
+  gphotos-import status          JSON state (what backup-dash shows)
+
+Safety:
+  * never deletes or changes anything in iCloud, Google, the zips, or iCloud-Photos/
+  * only ever ADDS files under Backup/Google-Photos/ (new name on collision)
+  * exact duplicates of files already in iCloud-Photos/ (same SHA-256) are not copied, only recorded
+  * a zip is imported only after `testzip()` passes and its size has been stable for 2 min
+    (so a half-finished Firefox download is never touched)
+Per-photo details (taken time, place, albums, sha256, duplicate-of) go to
+Backup/Google-Photos/_takeout/<zip-name>.jsonl; overall state to ~/.backup-dash/gphotos.json.
+"""
+import hashlib, json, os, re, shutil, sys, tempfile, time, zipfile
+from datetime import datetime, timezone
+
+HOME = os.path.expanduser("~")
+BACKUP = os.environ.get("GP_BACKUP", os.environ.get("BACKUP_ROOT", "/storage/emulated/0/Backup"))
+DEST = os.path.join(BACKUP, "Google-Photos")
+META = os.path.join(DEST, "_takeout")
+ICLOUD = os.path.join(BACKUP, "iCloud-Photos")
+DOWNLOADS = os.environ.get("GP_DOWNLOADS", "/storage/emulated/0/Download:/storage/emulated/0/Download/Firefox").split(":")
+STATE = os.path.join(HOME, ".backup-dash", "gphotos.json")
+HASHCACHE = os.path.join(HOME, ".backup-dash", "icloud-sha256.json")
+STABLE_S = int(os.environ.get("GP_STABLE_S", "120"))
+MEDIA = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".dng", ".raw",
+         ".cr2", ".nef", ".arw", ".mp4", ".mov", ".m4v", ".3gp", ".avi", ".mkv", ".webm", ".mpg", ".mts", ".m2ts"}
+ZIP_RE = re.compile(r"^takeout-.*\.zip$", re.I)
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def load_state():
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except Exception:
+        return {"zips": {}}
+
+
+def save_state(st):
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f, indent=1)
+    os.replace(tmp, STATE)
+
+
+def find_zips():
+    out = []
+    for d in DOWNLOADS:
+        try:
+            for n in os.listdir(d):
+                if ZIP_RE.match(n):
+                    out.append(os.path.join(d, n))
+        except OSError:
+            pass
+    return sorted(out)
+
+
+def is_stable(p):
+    try:
+        st = os.stat(p)
+    except OSError:
+        return False
+    if any(os.path.exists(p + s) for s in (".part", ".crdownload")):
+        return False
+    return time.time() - st.st_mtime >= STABLE_S
+
+
+def sha256_file(p, buf=1 << 20):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        while True:
+            b = f.read(buf)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+
+def icloud_hashes(log):
+    """sha256 of every iCloud-Photos file, cached by (size, mtime)."""
+    try:
+        with open(HASHCACHE) as f:
+            cache = json.load(f)
+    except Exception:
+        cache = {}
+    out, n, fresh = {}, 0, {}
+    for root, _, files in os.walk(ICLOUD):
+        for fn in files:
+            p = os.path.join(root, fn)
+            try:
+                s = os.stat(p)
+            except OSError:
+                continue
+            key = "%s|%d|%d" % (os.path.relpath(p, ICLOUD), s.st_size, int(s.st_mtime))
+            h = cache.get(key) or sha256_file(p)
+            fresh[key] = h
+            out.setdefault(h, os.path.relpath(p, BACKUP))
+            n += 1
+            if n % 500 == 0:
+                log("  hashed %d iCloud files" % n)
+    os.makedirs(os.path.dirname(HASHCACHE), exist_ok=True)
+    with open(HASHCACHE + ".tmp", "w") as f:
+        json.dump(fresh, f)
+    os.replace(HASHCACHE + ".tmp", HASHCACHE)
+    return out
+
+
+# ---------- Takeout JSON sidecar matching (handles the known naming quirks)
+SUFFIXES = [".supplemental-metadata", ".supplemental-metadat", ".supplemental-metada", ".supplemental-metad",
+            ".supplemental-meta", ".supplemental-met", ".supplemental-me", ".supplemental-m", ".supplemental-",
+            ".supplemental", ".supplementa", ".supplement", ".supplemen", ".suppleme", ".supplem", ".supple",
+            ".suppl", ".supp", ".sup", ".su", ".s", ""]
+
+
+def sidecar_for(name, jsons):
+    """name = media file name inside one Takeout folder; jsons = set of json names in that folder."""
+    base, ext = os.path.splitext(name)
+    num = ""
+    m = re.match(r"^(.*)\((\d+)\)$", base)            # IMG_1(1).JPG -> IMG_1.JPG(1).json
+    if m:
+        base, num = m.group(1), "(%s)" % m.group(2)
+    stem = base
+    for tag in ("-edited", "-bearbeitet", "-modifié", "-editado"):  # edited copy shares original's json
+        if stem.endswith(tag):
+            stem = stem[: -len(tag)]
+    cands = []
+    for orig in (base + ext, stem + ext, base, stem):
+        for s in SUFFIXES:
+            cands += [orig + s + num + ".json", orig + num + s + ".json"]
+    for c in cands:
+        if c in jsons:
+            return c
+    # Google truncates long names to 51 chars incl. ".json": prefix match
+    full = stem + ext
+    for j in jsons:
+        jb = j[:-5]
+        if len(j) >= 46 and full.startswith(jb.split(".supplemental")[0]) and (not num or num in j):
+            return j
+    return None
+
+
+FNAME_DT = re.compile(r"(20\d\d|19\d\d)[-_]?(0[1-9]|1[0-2])[-_]?([0-2]\d|3[01])[-_ T]?([01]\d|2[0-3])?[-_.]?([0-5]\d)?[-_.]?([0-5]\d)?")
+
+
+def ts_from_name(n):
+    m = FNAME_DT.search(n)
+    if not m:
+        return None
+    try:
+        parts = [int(x) if x else 0 for x in m.groups()]
+        return int(datetime(*parts, tzinfo=timezone.utc).timestamp())
+    except ValueError:
+        return None
+
+
+def previously_saved():
+    seen = {}
+    try:
+        names = [n for n in os.listdir(META) if n.endswith(".jsonl")]
+    except OSError:
+        return seen
+    for n in names:
+        with open(os.path.join(META, n)) as f:
+            for ln in f:
+                try:
+                    r = json.loads(ln)
+                except Exception:
+                    continue
+                if r.get("saved_as"):
+                    seen.setdefault(r["sha256"], r["saved_as"])
+    return seen
+
+
+def import_zip(zp, ic, log, seen):
+    zname = os.path.basename(zp)
+    res = {"zip": zp, "size": os.path.getsize(zp), "started": now(), "status": "importing",
+           "media": 0, "imported": 0, "imported_bytes": 0, "dup_icloud": 0, "dup_icloud_bytes": 0,
+           "dup_takeout": 0, "no_metadata": 0, "errors": []}
+    log("checking zip integrity: %s" % zname)
+    with zipfile.ZipFile(zp) as z:
+        bad = z.testzip()
+        if bad:
+            raise RuntimeError("zip is damaged (first bad entry: %s) - re-download it" % bad)
+        names = [i for i in z.infolist() if not i.is_dir()]
+        by_dir = {}
+        for i in names:
+            d, n = os.path.split(i.filename)
+            by_dir.setdefault(d, []).append(i)
+        os.makedirs(META, exist_ok=True)
+        mpath = os.path.join(META, zname[:-4] + ".jsonl")
+        tmpdir = tempfile.mkdtemp(prefix=".gp-", dir=DEST)
+        try:
+            with open(mpath, "a") as mf:
+                for d, items in sorted(by_dir.items()):
+                    jsons = {os.path.basename(i.filename) for i in items if i.filename.lower().endswith(".json")}
+                    album = os.path.basename(d)
+                    for i in items:
+                        n = os.path.basename(i.filename)
+                        if os.path.splitext(n)[1].lower() not in MEDIA:
+                            continue
+                        res["media"] += 1
+                        meta = {}
+                        j = sidecar_for(n, jsons)
+                        if j:
+                            try:
+                                meta = json.loads(z.read(os.path.join(d, j)).decode("utf-8", "replace"))
+                            except Exception:
+                                meta = {}
+                        if not meta:
+                            res["no_metadata"] += 1
+                        ts = None
+                        for k in ("photoTakenTime", "creationTime"):
+                            try:
+                                ts = int(meta[k]["timestamp"]); break
+                            except Exception:
+                                pass
+                        if ts is None:
+                            ts = ts_from_name(n)
+                        if ts is None:
+                            dt = i.date_time
+                            ts = int(datetime(*dt).replace(tzinfo=timezone.utc).timestamp())
+                        # stream to temp file + hash
+                        tp = os.path.join(tmpdir, "x")
+                        h = hashlib.sha256()
+                        with z.open(i) as src, open(tp, "wb") as dst:
+                            while True:
+                                b = src.read(1 << 20)
+                                if not b:
+                                    break
+                                h.update(b); dst.write(b)
+                        sha = h.hexdigest()
+                        rec = {"file": i.filename, "sha256": sha, "bytes": i.file_size,
+                               "taken": datetime.fromtimestamp(ts, timezone.utc).isoformat(),
+                               "album": album, "title": meta.get("title"), "description": meta.get("description") or None,
+                               "geo": {k: meta.get("geoData", {}).get(k) for k in ("latitude", "longitude")}
+                               if meta.get("geoData", {}).get("latitude") else None,
+                               "people": [p.get("name") for p in meta.get("people", [])] or None}
+                        if sha in ic:
+                            res["dup_icloud"] += 1; res["dup_icloud_bytes"] += i.file_size
+                            rec["duplicate_of"] = ic[sha]; os.remove(tp)
+                        elif sha in seen:
+                            res["dup_takeout"] += 1; rec["duplicate_of"] = seen[sha]; os.remove(tp)
+                        else:
+                            t = datetime.fromtimestamp(ts, timezone.utc)
+                            out_dir = os.path.join(DEST, "%04d" % t.year, "%02d" % t.month)
+                            os.makedirs(out_dir, exist_ok=True)
+                            dest = os.path.join(out_dir, n)
+                            k = 1
+                            while os.path.exists(dest):
+                                b, e = os.path.splitext(n)
+                                dest = os.path.join(out_dir, "%s-gp%d%s" % (b, k, e)); k += 1
+                            shutil.move(tp, dest)
+                            os.utime(dest, (ts, ts))
+                            rel = os.path.relpath(dest, BACKUP)
+                            seen[sha] = rel; rec["saved_as"] = rel
+                            res["imported"] += 1; res["imported_bytes"] += i.file_size
+                        mf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                        if res["media"] % 200 == 0:
+                            log("  %d media processed (%d new, %d already in iCloud)" % (res["media"], res["imported"], res["dup_icloud"]))
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+    res["status"] = "imported"
+    res["finished"] = now()
+    return res
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    st = load_state()
+    log = lambda m: print("%s %s" % (datetime.now().strftime("%F %T"), m), flush=True)
+    if cmd == "status":
+        st["waiting"] = [z for z in find_zips() if z not in st["zips"]]
+        print(json.dumps(st, indent=1)); return
+    if cmd == "scan":
+        for z in find_zips():
+            s = st["zips"].get(z, {}).get("status", "new")
+            print("%-10s %-8s %s" % (s, "stable" if is_stable(z) else "growing", z))
+        return
+    if cmd == "run":
+        zips = sys.argv[2:] or [z for z in find_zips() if st["zips"].get(z, {}).get("status") != "imported" and is_stable(z)]
+        if not zips:
+            log("nothing to import"); return
+        log("hashing iCloud-Photos for duplicate detection")
+        ic = icloud_hashes(log)
+        log("  %d iCloud files hashed" % len(ic))
+        for z in zips:
+            st["zips"][z] = {"status": "importing", "started": now()}
+            save_state(st)
+            try:
+                r = import_zip(z, ic, log, previously_saved())
+            except Exception as e:
+                r = {"zip": z, "status": "failed", "error": str(e)[:500], "finished": now()}
+            st["zips"][z] = r
+            st["last_run"] = now()
+            save_state(st)
+            log("%s: %s" % (os.path.basename(z), json.dumps({k: v for k, v in r.items() if k != "errors"})))
+        return
+    print(__doc__); sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,8 @@
+# pocket-vault settings. Copy to ~/.config/pocket-vault/vault.conf (install.sh does this once).
+# Sourced by the shell scripts and the backup-dash runit service.
+
+# Where every backup lands (shared storage survives a Termux reinstall).
+BACKUP_ROOT=/storage/emulated/0/Backup
+
+# Dashboard port (tailnet + loopback only; LAN clients get 403).
+BACKUP_DASH_PORT=8099

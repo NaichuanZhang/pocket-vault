@@ -1,0 +1,877 @@
+#!/data/data/com.termux/files/usr/bin/python3
+"""backup-dash: status dashboard + retry engine for the pocket-vault phone backup jobs.
+
+Serves http://<tailnet-ip>:8099/ (tailnet + loopback clients only).
+Reads logs/markers written by watchdog, icloud-nightly, icloud-sync, drive-sync;
+scans $BACKUP_ROOT every SCAN_EVERY seconds and records a changelog
+of added / removed / modified files in ~/.backup-dash/changes.jsonl.
+Never writes to iCloud or to the Backup tree itself; never reads secrets.
+Retry engine: when the nightly backup fails or a scheduled night is missed, it re-runs
+~/bin/icloud-nightly (copy-only) after 10 min, 30 min, 2 h, 6 h; never on sign-in failures,
+never 02:30-04:30. State: ~/.backup-dash/retry.json. Manual run + on/off via POST /api/run, /api/autoretry.
+"""
+import ast, gzip, ipaddress, json, os, re, subprocess, sys, threading, time
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HOME = os.path.expanduser("~")
+PREFIX = os.environ.get("PREFIX", "/data/data/com.termux/files/usr")
+BACKUP = os.environ.get("BACKUP_ROOT", "/storage/emulated/0/Backup")
+ST = os.path.join(HOME, ".icloudpd")
+LOGS = os.path.join(ST, "logs")
+SVDIR = os.path.join(PREFIX, "var/service")
+SVLOG = os.path.join(PREFIX, "var/log/sv")
+DASH = os.path.join(HOME, ".backup-dash")
+MANIFEST = os.path.join(DASH, "manifest.json.gz")
+CHANGES = os.path.join(DASH, "changes.jsonl")
+PORT = int(os.environ.get("BACKUP_DASH_PORT", "8099"))
+SCAN_EVERY = int(os.environ.get("BACKUP_DASH_SCAN", "600"))
+SAMPLE = 40
+ALLOWED = [ipaddress.ip_network(n) for n in ("100.64.0.0/10", "127.0.0.0/8", "fd7a:115c:a1e0::/48", "::1/128")]
+
+os.makedirs(DASH, exist_ok=True)
+_lock = threading.Lock()
+_scan = {"at": None, "areas": {}, "busy": False, "error": None, "secs": None}
+
+
+# ---------------------------------------------------------------- helpers
+def now_utc():
+    return datetime.now(timezone.utc)
+
+
+def iso(ts):
+    return datetime.fromtimestamp(ts, timezone.utc).isoformat() if ts else None
+
+
+def read(path, default=None):
+    try:
+        with open(path, errors="replace") as f:
+            return f.read()
+    except OSError:
+        return default
+
+
+def mtime(path):
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return None
+
+
+def tail_lines(path, n=4000, maxbytes=2_000_000):
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - maxbytes))
+            data = f.read().decode(errors="replace")
+    except OSError:
+        return []
+    lines = data.splitlines()
+    if size > maxbytes and lines:
+        lines = lines[1:]
+    return lines[-n:]
+
+
+def pid_alive(pidfile):
+    p = read(pidfile)
+    if not p or not p.strip().isdigit():
+        return None
+    try:
+        os.kill(int(p), 0)
+        return int(p)
+    except OSError:
+        return None
+
+
+def run(cmd, timeout=8):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
+    except Exception:
+        return ""
+
+
+def local_tz_name():
+    return run(["getprop", "persist.sys.timezone"]).strip() or time.strftime("%Z")
+
+
+# ---------------------------------------------------------------- services
+def services():
+    out = []
+    try:
+        names = sorted(os.listdir(SVDIR))
+    except OSError:
+        names = []
+    for name in names:
+        line = run(["sv", "status", os.path.join(SVDIR, name)]).strip()
+        m = re.match(r"(\w+): [^:]+: (?:\(pid (\d+)\) )?(\d+)s", line)
+        out.append({
+            "name": name,
+            "state": m.group(1) if m else "unknown",
+            "pid": int(m.group(2)) if m and m.group(2) else None,
+            "uptime_s": int(m.group(3)) if m else None,
+            "raw": line[:200],
+        })
+    return out
+
+
+# ---------------------------------------------------------------- watchdog
+WD_RE = re.compile(r"^(\d{4}-\d\d-\d\d_\d\d:\d\d:\d\d)\.\d+ (\S+ \S+) (.*)$")
+
+
+def watchdog(hours=72):
+    d = os.path.join(SVLOG, "watchdog")
+    try:
+        files = sorted(f for f in os.listdir(d) if f.endswith(".u") or f == "current")
+    except OSError:
+        files = []
+    files.sort(key=lambda f: (f == "current", f))
+    cutoff = now_utc() - timedelta(hours=hours)
+    ticks = []
+    for f in files:
+        p = os.path.join(d, f)
+        if f != "current" and (mtime(p) or 0) < cutoff.timestamp():
+            continue
+        for ln in tail_lines(p, 20000):
+            m = WD_RE.match(ln)
+            if not m:
+                continue
+            t = datetime.strptime(m.group(1), "%Y-%m-%d_%H:%M:%S").replace(tzinfo=timezone.utc)
+            if t < cutoff:
+                continue
+            kv = dict(x.split("=", 1) for x in m.group(3).split() if "=" in x)
+            ticks.append({"t": t.isoformat(), "local": m.group(2), **kv})
+    gaps, prev = [], None
+    for tk in ticks:
+        t = datetime.fromisoformat(tk["t"])
+        if prev and (t - prev).total_seconds() > 600:
+            gaps.append({"from": prev.isoformat(), "to": t.isoformat(),
+                         "minutes": round((t - prev).total_seconds() / 60)})
+        prev = t
+    last = ticks[-1] if ticks else None
+    age = (now_utc() - datetime.fromisoformat(last["t"])).total_seconds() if last else None
+    down = {k: sum(1 for t in ticks if t.get(k) == "DOWN") for k in ("adb", "tailscale")}
+    events = [t for t in ticks if any(t.get(k) not in (None, "-", "ok") for k in ("adb", "tailscale", "icloud", "drive", "nightly"))]
+    # compress: keep state transitions only
+    trans, seen = [], {}
+    for t in ticks:
+        for k in ("adb", "tailscale", "icloud", "drive", "nightly"):
+            v = t.get(k)
+            if v is None:
+                continue
+            if seen.get(k) != v and not (k == "nightly" and v == "-" and k not in seen):
+                if k in seen or v not in ("ok", "-"):
+                    trans.append({"t": t["t"], "local": t["local"], "key": k, "from": seen.get(k), "to": v})
+            seen[k] = v
+    return {
+        "last": last, "age_s": age, "ticks": len(ticks), "hours": hours,
+        "gaps": gaps[-20:], "down_ticks": down, "transitions": trans[-60:],
+        "mem_series": [[t["t"], int(t["mem"].rstrip("M"))] for t in ticks if t.get("mem", "").rstrip("M").isdigit()][-720:],
+        "notable": len(events),
+    }
+
+
+# ---------------------------------------------------------------- nightly
+NL_START = re.compile(r"^=== (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) nightly start")
+NL_END = re.compile(r"^=== (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) nightly end")
+STEP = re.compile(r"^(photos|drive|data) (ok|FAILED)(?: rc=(\d+))?")
+AUTH_RE = re.compile(r"(?i)authenticat|two-factor|\b2fa\b|\b2sa\b|invalid (email|password)|re-?approv|trust token|unauthori[sz]ed|\b401\b|password.*(wrong|incorrect)|login required|session.*expired|icloud-login|drive-login")
+DL = re.compile(r"INFO\s+Downloaded (\S+)")
+SUMLINE = re.compile(r"^(contacts|calendar|reminders|notes): (.*)$")
+
+
+def nightly():
+    runs, cur = [], None
+    for ln in tail_lines(os.path.join(LOGS, "nightly.log"), 50000, 8_000_000):
+        m = NL_START.match(ln)
+        if m:
+            if cur:
+                cur["status"] = "incomplete"
+                runs.append(cur)
+            cur = {"start": m.group(1), "end": None, "steps": {}, "downloaded": 0, "samples": [],
+                   "summary": {}, "errors": [], "status": "running"}
+            continue
+        if not cur:
+            continue
+        m = NL_END.match(ln)
+        if m:
+            cur["end"] = m.group(1)
+            bad = [k for k, v in cur["steps"].items() if v["ok"] is False]
+            cur["status"] = "failed" if bad else ("ok" if len(cur["steps"]) == 3 else "partial")
+            runs.append(cur)
+            cur = None
+            continue
+        m = STEP.match(ln)
+        if m:
+            cur["steps"][m.group(1)] = {"ok": m.group(2) == "ok", "rc": int(m.group(3)) if m.group(3) else 0}
+            continue
+        m = DL.search(ln)
+        if m:
+            cur["downloaded"] += 1
+            if len(cur["samples"]) < 15:
+                cur["samples"].append(m.group(1))
+            continue
+        m = SUMLINE.match(ln)
+        if m:
+            cur["summary"][m.group(1)] = m.group(2)[:300]
+            try:
+                cur.setdefault("counts", {})[m.group(1)] = ast.literal_eval(m.group(2))
+            except Exception:
+                pass
+            continue
+        if AUTH_RE.search(ln):
+            cur["auth"] = True
+        if re.search(r"ERROR|Traceback|FAILED|Exception", ln) and len(cur["errors"]) < 20:
+            cur["errors"].append(ln[:300])
+    if cur:
+        # still running if the log was touched recently, otherwise it died
+        age = time.time() - (mtime(os.path.join(LOGS, "nightly.log")) or 0)
+        cur["status"] = "running" if age < 3 * 3600 else "incomplete"
+        runs.append(cur)
+    for r in runs:
+        if r["start"] and r["end"]:
+            a = datetime.strptime(r["start"], "%Y-%m-%d %H:%M:%S")
+            b = datetime.strptime(r["end"], "%Y-%m-%d %H:%M:%S")
+            r["duration_s"] = int((b - a).total_seconds())
+    # missed days: every calendar day since the first run without a run start
+    missed = []
+    if runs:
+        first = datetime.strptime(runs[0]["start"][:10], "%Y-%m-%d").date()
+        have = {r["start"][:10] for r in runs}
+        today = datetime.now().date()
+        d = first
+        while d <= today:
+            ds = d.isoformat()
+            # today's run is only "missed" once 04:00 local has passed
+            if ds not in have and (d < today or datetime.now().hour >= 4):
+                missed.append(ds)
+            d += timedelta(days=1)
+    n = datetime.now()
+    nxt = n.replace(hour=3, minute=0, second=0, microsecond=0)
+    started_today = read(os.path.join(ST, "nightly-started"), "").strip() == n.date().isoformat()
+    if n >= nxt or started_today:
+        nxt += timedelta(days=1)
+    return {
+        "runs": list(reversed(runs[-30:])),
+        "last_ok": next((r["start"][:10] for r in reversed(runs) if r["status"] == "ok"), None),
+        "last_ok_at": next((r["start"] for r in reversed(runs) if r["status"] == "ok"), None),
+        "marker_last_ok": (read(os.path.join(ST, "nightly-last-ok"), "") or "").strip() or None,
+        "last_started": (read(os.path.join(ST, "nightly-started"), "") or "").strip() or None,
+        "missed_days": missed[-30:],
+        "missed_since_ok": [d for d in missed if not any(r["status"] == "ok" and r["start"][:10] >= d for r in runs)],
+        "next_run_local": nxt.strftime("%Y-%m-%d %H:%M"),
+    }
+
+
+# ---------------------------------------------------------------- retry engine
+# When the nightly backup fails, or a scheduled night was missed (phone off), re-run icloud-nightly
+# (copy-only, idempotent: photos stop after 50 already-saved items, rclone copies only changes).
+RETRY_FILE = os.path.join(DASH, "retry.json")
+RETRY_DELAYS = [600, 1800, 7200, 21600]      # 10 min, 30 min, 2 h, 6 h after the problem / previous attempt
+QUIET = (2.5, 4.5)                          # never start 02:30-04:30 local: the watchdog's own nightly slot
+SLOT_GRACE = 90 * 60                         # give the scheduled 03:00 run 90 min before calling it missed
+NIGHTLY = os.path.join(HOME, "bin", "icloud-nightly")
+ACTIVE_PATTERNS = ["bin/gphotos-import run", "bin/icloud-nightly", "icloudpd", "rclone copy icloud:", "icloud_export.py", "drive-sync _bg"]
+_rlock = threading.RLock()
+
+
+def load_retry():
+    try:
+        r = json.loads(read(RETRY_FILE, "{}") or "{}")
+    except Exception:
+        r = {}
+    r.setdefault("auto", True)
+    r.setdefault("incident", None)
+    r.setdefault("history", [])
+    return r
+
+
+def save_retry(r):
+    r["history"] = r["history"][-40:]
+    tmp = RETRY_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(r, f, indent=1)
+    os.replace(tmp, RETRY_FILE)
+
+
+def job_active():
+    me = str(os.getpid())
+    for pat in ACTIVE_PATTERNS:
+        if [p for p in run(["pgrep", "-f", pat]).split() if p != me]:
+            return pat
+    return None
+
+
+def last_slot(now):
+    s = now.replace(hour=3, minute=0, second=0, microsecond=0)
+    return s if now >= s else s - timedelta(days=1)
+
+
+def in_quiet(now):
+    h = now.hour + now.minute / 60
+    return QUIET[0] <= h < QUIET[1]
+
+
+def run_start(r):
+    try:
+        return datetime.strptime(r["start"], "%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return None
+
+
+def need_retry(nl, now):
+    """(reason, blocked): reason is None when nothing needs re-running."""
+    runs = nl["runs"]                      # newest first
+    if not runs:
+        return None, None
+    r0 = runs[0]
+    if r0["status"] == "running":
+        return None, None
+    if r0["status"] in ("failed", "partial", "incomplete"):
+        if r0.get("auth"):
+            return "last run failed: iCloud sign-in problem", "sign-in"
+        bad = [k for k, v in r0["steps"].items() if not v["ok"]]
+        return "last run %s (%s)" % (r0["status"], ", ".join(bad) or "did not finish"), None
+    slot = last_slot(now)
+    ok_after_slot = any(r["status"] == "ok" and (run_start(r) or datetime.min) >= slot for r in runs)
+    if not ok_after_slot and (now - slot).total_seconds() > SLOT_GRACE:
+        return "scheduled run at %s 03:00 did not happen (phone off or asleep)" % slot.strftime("%a %b %d"), None
+    return None, None
+
+
+def launch_nightly(trigger):
+    if job_active():
+        return False, "a backup is already running"
+    log = open(os.path.join(DASH, "retry-launch.log"), "a")
+    log.write("%s launch %s\n" % (datetime.now().strftime("%F %T"), trigger))
+    log.flush()
+    subprocess.Popen(["bash", NIGHTLY], stdout=log, stderr=log, stdin=subprocess.DEVNULL,
+                     start_new_session=True, cwd=HOME)
+    return True, "started"
+
+
+def record_launch(r, trigger, reason, counted):
+    ev = {"at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "trigger": trigger, "reason": reason, "result": "running"}
+    r["history"].append(ev)
+    if counted and r["incident"]:
+        r["incident"]["attempts"].append(ev["at"])
+
+
+def settle_results(r, nl):
+    """Fill in each launch's result from the nightly log (the run that started within 2 min of it)."""
+    for ev in r["history"]:
+        if ev.get("result") != "running":
+            continue
+        at = datetime.strptime(ev["at"], "%Y-%m-%d %H:%M:%S")
+        for run_ in nl["runs"]:
+            st = run_start(run_)
+            if st and timedelta(seconds=-5) <= st - at <= timedelta(minutes=2):
+                if run_["status"] != "running":
+                    ev["result"] = run_["status"]
+                ev["run_start"] = run_["start"]
+                break
+        else:
+            if (datetime.now() - at).total_seconds() > 4 * 3600:
+                ev["result"] = "no run logged"
+
+
+def retry_tick():
+    with _rlock:
+        r = load_retry()
+        nl = nightly()
+        now = datetime.now()
+        settle_results(r, nl)
+        reason, blocked = need_retry(nl, now)
+        inc = r["incident"]
+        active = job_active()
+        if not reason:
+            if inc and not active:
+                r["history"].append({"at": now.strftime("%Y-%m-%d %H:%M:%S"), "trigger": "resolved",
+                                     "reason": inc["reason"], "result": "ok"})
+                r["incident"] = None
+            r["next_at"] = None
+            save_retry(r)
+            return
+        if not inc:
+            inc = r["incident"] = {"since": now.strftime("%Y-%m-%d %H:%M:%S"), "reason": reason, "attempts": []}
+        inc["reason"], inc["blocked"] = reason, blocked
+        n = len(inc["attempts"])
+        inc["gave_up"] = n >= len(RETRY_DELAYS)
+        base = datetime.strptime(inc["attempts"][-1] if n else inc["since"], "%Y-%m-%d %H:%M:%S")
+        nxt = None if (inc["gave_up"] or blocked) else base + timedelta(seconds=RETRY_DELAYS[n])
+        if nxt and in_quiet(nxt):
+            nxt = nxt.replace(hour=4, minute=30, second=0)
+        r["next_at"] = nxt.strftime("%Y-%m-%d %H:%M:%S") if (nxt and r["auto"] and not active) else None
+        if r["auto"] and nxt and now >= nxt and not active and not in_quiet(now):
+            label = "auto retry %d/%d" % (n + 1, len(RETRY_DELAYS))
+            ok, _ = launch_nightly(label)
+            if ok:
+                record_launch(r, label, reason, True)
+                r["next_at"] = None
+        save_retry(r)
+
+
+# ---------------------------------------------------------------- Google Photos (Takeout zips in Downloads)
+GP_STATE = os.path.join(DASH, "gphotos.json")
+GP_BIN = os.path.join(HOME, "bin", "gphotos-import")
+GP_LOG = os.path.join(DASH, "gphotos-import.log")
+GP_DIRS = ["/storage/emulated/0/Download", "/storage/emulated/0/Download/Firefox"]
+
+
+def gp_zips():
+    out = []
+    for d in GP_DIRS:
+        try:
+            for n in os.listdir(d):
+                if re.match(r"^takeout-.*\.zip$", n, re.I):
+                    p = os.path.join(d, n)
+                    st = os.stat(p)
+                    out.append({"path": p, "name": n, "bytes": st.st_size, "mtime": iso(st.st_mtime),
+                                "downloading": os.path.exists(p + ".part") or time.time() - st.st_mtime < 120})
+            for n in os.listdir(d):
+                if re.match(r"^takeout-.*\.zip\.part$", n, re.I) and not any(z["name"] + ".part" == n for z in out):
+                    p = os.path.join(d, n)
+                    out.append({"path": p[:-5], "name": n[:-5], "bytes": os.path.getsize(p), "mtime": iso(mtime(p)), "downloading": True})
+        except OSError:
+            pass
+    return out
+
+
+def gp_running():
+    return bool([p for p in run(["pgrep", "-f", "bin/gphotos-import run"]).split() if p != str(os.getpid())])
+
+
+def gphotos_status():
+    try:
+        st = json.loads(read(GP_STATE, "{}") or "{}")
+    except Exception:
+        st = {}
+    zs = st.get("zips", {})
+    found = gp_zips()
+    for z in found:
+        z["state"] = zs.get(z["path"], {}).get("status", "downloading" if z["downloading"] else "waiting")
+    tot = {k: sum(r.get(k, 0) for r in zs.values() if r.get("status") == "imported")
+           for k in ("media", "imported", "imported_bytes", "dup_icloud", "dup_icloud_bytes", "dup_takeout", "no_metadata")}
+    return {"running": gp_running(), "zips": found, "imports": zs, "totals": tot,
+            "last_run": st.get("last_run"), "log_tail": tail_lines(GP_LOG, 6)}
+
+
+def gphotos_tick():
+    if not os.path.exists(GP_BIN) or gp_running():
+        return
+    st = gphotos_status()
+    todo = [z for z in st["zips"] if z["state"] in ("waiting", "failed") and not z["downloading"]
+            and st["imports"].get(z["path"], {}).get("status") != "failed"]
+    if todo:
+        log = open(GP_LOG, "a")
+        subprocess.Popen(["python3", GP_BIN, "run"], stdout=log, stderr=log, stdin=subprocess.DEVNULL,
+                         start_new_session=True, cwd=HOME)
+
+
+def retry_loop():
+    time.sleep(20)
+    while True:
+        try:
+            retry_tick()
+        except Exception as e:
+            print("retry_tick error: %r" % e, flush=True)
+        try:
+            gphotos_tick()
+        except Exception as e:
+            print("gphotos_tick error: %r" % e, flush=True)
+        time.sleep(60)
+
+
+def retry_status():
+    with _rlock:
+        r = load_retry()
+    r["active"] = job_active()
+    r["policy"] = {"delays_s": RETRY_DELAYS, "quiet": QUIET, "slot_grace_s": SLOT_GRACE}
+    r["history"] = list(reversed(r["history"][-15:]))
+    return r
+
+
+def manual_run():
+    with _rlock:
+        r = load_retry()
+        ok, msg = launch_nightly("manual")
+        if ok:
+            record_launch(r, "manual", (r["incident"] or {}).get("reason", "requested from the app"), False)
+            save_retry(r)
+    return ok, msg
+
+
+def set_auto(on):
+    with _rlock:
+        r = load_retry()
+        r["auto"] = bool(on)
+        r["history"].append({"at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                             "trigger": "auto-retry " + ("on" if on else "off"), "reason": "changed in the app", "result": "-"})
+        save_retry(r)
+
+
+# ---------------------------------------------------------------- photos / drive / data
+def photos():
+    lines = [l for l in tail_lines(os.path.join(LOGS, "sync.log"), 400) if l.strip()]
+    errs = [l[:300] for l in lines if re.search(r"ERROR|Traceback|Exception", l)][-10:]
+    return {
+        "running_pid": pid_alive(os.path.join(ST, "sync.pid")),
+        "initial_done": os.path.exists(os.path.join(ST, "initial-done")),
+        "initial_done_at": iso(mtime(os.path.join(ST, "initial-done"))),
+        "last_line": lines[-1][:300] if lines else None,
+        "log_mtime": iso(mtime(os.path.join(LOGS, "sync.log"))),
+        "recent_errors": errs,
+        "cookies_mtime": iso(max([mtime(os.path.join(ST, "cookies", f)) or 0 for f in (os.listdir(os.path.join(ST, "cookies")) if os.path.isdir(os.path.join(ST, "cookies")) else [])] or [0]) or None),
+        "reauth_every_days": 60,
+    }
+
+
+RC_STATS = re.compile(r"(\S+ \S+) INFO\s+:\s+(.+?B / .+?B, .*)$")
+
+
+def drive():
+    log = os.path.join(LOGS, "drive.log")
+    lines = tail_lines(log, 6000, 3_000_000)
+    errs = [l[:300] for l in lines if " ERROR " in l]
+    stats = [l for l in lines if RC_STATS.search(l)]
+    copied = [l for l in lines if ": Copied (" in l]
+    nothing = [l for l in lines if "There was nothing to transfer" in l]
+    login_at = (read(os.path.join(ST, "drive-login-at"), "") or "").strip()
+    login_days = None
+    if login_at.isdigit():
+        login_days = (time.time() - int(login_at)) / 86400
+    return {
+        "running_pid": pid_alive(os.path.join(ST, "drive.pid")),
+        "last_exit": (read(os.path.join(ST, "drive.exit"), "") or "").strip() or None,
+        "initial_done": os.path.exists(os.path.join(ST, "drive-initial-done")),
+        "login_at": iso(int(login_at)) if login_at.isdigit() else None,
+        "login_age_days": round(login_days, 1) if login_days is not None else None,
+        "login_expires_in_days": round(30 - login_days, 1) if login_days is not None else None,
+        "error_count": len(errs), "recent_errors": errs[-8:],
+        "last_stats": stats[-1][:300] if stats else None,
+        "last_nothing_to_transfer": nothing[-1][:40] if nothing else None,
+        "recent_copied": [l[:300] for l in copied[-10:]],
+        "log_mtime": iso(mtime(log)),
+        "log_tz": "UTC (rclone)",
+    }
+
+
+def data_exports():
+    base = os.path.join(BACKUP, "iCloud-Data")
+    snaps = []
+    try:
+        names = sorted((d for d in os.listdir(base) if re.match(r"\d{4}-\d\d-\d\d$", d)), reverse=True)
+    except OSError:
+        names = []
+    for d in names:
+        p = os.path.join(base, d)
+        s = None
+        try:
+            s = json.loads(read(os.path.join(p, "summary.json"), "null"))
+        except Exception:
+            pass
+        files = size = 0
+        for root, _, fs in os.walk(p):
+            for f in fs:
+                files += 1
+                try:
+                    size += os.path.getsize(os.path.join(root, f))
+                except OSError:
+                    pass
+        snaps.append({"date": d, "files": files, "bytes": size, "summary": s})
+    return {"snapshots": snaps, "keep": 14}
+
+
+def storage():
+    try:
+        st = os.statvfs(BACKUP)
+        return {"total": st.f_blocks * st.f_frsize, "free": st.f_bavail * st.f_frsize}
+    except OSError:
+        return {}
+
+
+def logins():
+    p, d = photos(), drive()
+    items = []
+    if p["cookies_mtime"]:
+        age = (now_utc() - datetime.fromisoformat(p["cookies_mtime"])).days
+        items.append({"name": "icloudpd (Photos) session", "age_days": age, "expires_in_days": 60 - age,
+                      "fix": "ssh -t phone icloud-login", "approx": True})
+    if d["login_age_days"] is not None:
+        items.append({"name": "rclone iCloud Drive trust token", "age_days": d["login_age_days"],
+                      "expires_in_days": d["login_expires_in_days"], "fix": "ssh -t phone drive-login", "approx": False})
+    return items
+
+
+# ---------------------------------------------------------------- scanner / changelog
+def scan_tree():
+    files = {}
+    for root, dirs, fs in os.walk(BACKUP):
+        dirs[:] = [x for x in dirs if not x.startswith(".")]
+        for f in fs:
+            p = os.path.join(root, f)
+            try:
+                s = os.stat(p)
+            except OSError:
+                continue
+            files[os.path.relpath(p, BACKUP)] = (s.st_size, int(s.st_mtime))
+    return files
+
+
+def area_of(rel):
+    return rel.split(os.sep, 1)[0] if os.sep in rel else "(root)"
+
+
+def summarize(files):
+    areas = {}
+    for rel, (sz, _) in files.items():
+        a = areas.setdefault(area_of(rel), {"files": 0, "bytes": 0})
+        a["files"] += 1
+        a["bytes"] += sz
+    return areas
+
+
+def load_manifest():
+    try:
+        with gzip.open(MANIFEST, "rt") as f:
+            m = json.load(f)
+        return m["at"], {k: tuple(v) for k, v in m["files"].items()}
+    except Exception:
+        return None, None
+
+
+def save_manifest(at, files):
+    tmp = MANIFEST + ".tmp"
+    with gzip.open(tmp, "wt") as f:
+        json.dump({"at": at, "files": files}, f)
+    os.replace(tmp, MANIFEST)
+
+
+def diff(old, new):
+    out = {}
+    for rel in new.keys() - old.keys():
+        a = out.setdefault(area_of(rel), {"added": [], "removed": [], "modified": []})
+        a["added"].append((rel, new[rel][0]))
+    for rel in old.keys() - new.keys():
+        a = out.setdefault(area_of(rel), {"added": [], "removed": [], "modified": []})
+        a["removed"].append((rel, old[rel][0]))
+    for rel in new.keys() & old.keys():
+        if new[rel] != old[rel]:
+            a = out.setdefault(area_of(rel), {"added": [], "removed": [], "modified": []})
+            a["modified"].append((rel, new[rel][0] - old[rel][0]))
+    res = {}
+    for area, d in out.items():
+        res[area] = {}
+        for k, items in d.items():
+            items.sort()
+            res[area][k] = {
+                "count": len(items),
+                "bytes": sum(x[1] for x in items),
+                "sample": [[r, b] for r, b in items[:SAMPLE]],
+            }
+    return res
+
+
+def do_scan():
+    with _lock:
+        if _scan["busy"]:
+            return
+        _scan["busy"] = True
+    t0 = time.time()
+    try:
+        new = scan_tree()
+        prev_at, old = load_manifest()
+        at = time.time()
+        if old is None:
+            ev = {"at": iso(at), "kind": "baseline", "areas": {a: {"added": {"count": s["files"], "bytes": s["bytes"], "sample": []}} for a, s in summarize(new).items()}}
+            append_change(ev)
+        else:
+            d = diff(old, new)
+            if d:
+                append_change({"at": iso(at), "since": iso(prev_at), "kind": "change", "areas": d})
+        save_manifest(at, new)
+        with _lock:
+            _scan.update(at=iso(at), areas=summarize(new), error=None, secs=round(time.time() - t0, 1))
+    except Exception as e:
+        with _lock:
+            _scan["error"] = repr(e)
+    finally:
+        with _lock:
+            _scan["busy"] = False
+
+
+def append_change(ev):
+    with open(CHANGES, "a") as f:
+        f.write(json.dumps(ev) + "\n")
+
+
+def changes(limit=200):
+    out = []
+    for ln in tail_lines(CHANGES, limit, 10_000_000):
+        try:
+            out.append(json.loads(ln))
+        except Exception:
+            pass
+    return list(reversed(out))
+
+
+def scanner_loop():
+    while True:
+        do_scan()
+        time.sleep(SCAN_EVERY)
+
+
+# ---------------------------------------------------------------- status
+def status():
+    with _lock:
+        scan = dict(_scan)
+    wd = watchdog()
+    nl = nightly()
+    ph, dr = photos(), drive()
+    alerts = []
+    if wd["age_s"] is None or wd["age_s"] > 600:
+        alerts.append({"level": "bad", "msg": "watchdog has not logged for %s" % (fmt_age(wd["age_s"]) if wd["age_s"] else "ever")})
+    if wd["last"] and wd["last"].get("adb") == "DOWN":
+        alerts.append({"level": "warn", "msg": "self-adb loopback is DOWN (phone CLI and Tailscale auto-reconnect disabled) - plug into the Mac or run adb tcpip 5555"})
+    if wd["last"] and wd["last"].get("tailscale") == "DOWN":
+        alerts.append({"level": "warn", "msg": "watchdog reports tailscale=DOWN (its check needs adb; may be a false alarm while adb is down)"})
+    if nl["missed_since_ok"]:
+        alerts.append({"level": "bad", "msg": "nightly did not run on: " + ", ".join(nl["missed_since_ok"][-10:])})
+    rt = load_retry()
+    inc = rt.get("incident") or {}
+    if inc.get("blocked") == "sign-in":
+        alerts.append({"level": "bad", "msg": "backup failed because the iCloud sign-in expired - automatic retries paused until you sign in again"})
+    elif inc.get("gave_up"):
+        alerts.append({"level": "bad", "msg": "automatic retries gave up after %d tries" % len(inc.get("attempts", []))})
+    if nl["runs"] and nl["runs"][0]["status"] in ("failed", "incomplete", "partial"):
+        alerts.append({"level": "bad", "msg": "last nightly run (%s) %s" % (nl["runs"][0]["start"], nl["runs"][0]["status"])})
+    for l in logins():
+        if l["expires_in_days"] is not None and l["expires_in_days"] < 7:
+            alerts.append({"level": "bad" if l["expires_in_days"] < 2 else "warn",
+                           "msg": "%s expires in ~%s days - run %s" % (l["name"], round(l["expires_in_days"]), l["fix"])})
+    if dr["last_exit"] not in (None, "0"):
+        alerts.append({"level": "bad", "msg": "last drive-sync exit code %s" % dr["last_exit"]})
+    sto = storage()
+    if sto.get("free") and sto["free"] < 20 * 2**30:
+        alerts.append({"level": "warn", "msg": "less than 20 GB free on shared storage"})
+    return {
+        "generated_at": now_utc().isoformat(),
+        "phone_local_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "phone_tz": local_tz_name(),
+        "alerts": alerts,
+        "services": services(),
+        "watchdog": wd,
+        "nightly": nl,
+        "retry": retry_status(),
+        "gphotos": gphotos_status(),
+        "photos": ph,
+        "drive": dr,
+        "data": data_exports(),
+        "logins": logins(),
+        "storage": sto,
+        "scan": scan,
+        "boot": [l for l in (read(os.path.join(HOME, "boot.log"), "") or "").splitlines() if l][-10:],
+    }
+
+
+def fmt_age(s):
+    s = int(s)
+    if s < 120:
+        return "%ds" % s
+    if s < 7200:
+        return "%dm" % (s // 60)
+    if s < 172800:
+        return "%dh" % (s // 3600)
+    return "%dd" % (s // 86400)
+
+
+# ---------------------------------------------------------------- http
+class H(BaseHTTPRequestHandler):
+    server_version = "backup-dash/1"
+
+    def log_message(self, *a):
+        pass
+
+    def allowed(self):
+        try:
+            ip = ipaddress.ip_address(self.client_address[0].split("%")[0])
+            if getattr(ip, "ipv4_mapped", None):
+                ip = ip.ipv4_mapped
+            return any(ip in n for n in ALLOWED)
+        except ValueError:
+            return False
+
+    def send(self, code, body, ctype):
+        b = body if isinstance(body, bytes) else body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(b)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(b)
+
+    def do_GET(self):
+        if not self.allowed():
+            return self.send(403, "tailnet only\n", "text/plain")
+        path = self.path.split("?", 1)[0]
+        try:
+            if path == "/":
+                return self.send(200, read(os.path.join(os.path.dirname(os.path.realpath(__file__)), "backup-dash.html"), "missing backup-dash.html"), "text/html; charset=utf-8")
+            if path == "/api/status":
+                return self.send(200, json.dumps(status()), "application/json")
+            if path == "/api/changes":
+                return self.send(200, json.dumps(changes()), "application/json")
+            if path == "/api/log":
+                q = dict(x.split("=", 1) for x in self.path.split("?", 1)[1].split("&") if "=" in x) if "?" in self.path else {}
+                logs = {"nightly": os.path.join(LOGS, "nightly.log"), "drive": os.path.join(LOGS, "drive.log"),
+                        "photos": os.path.join(LOGS, "sync.log"), "watchdog": os.path.join(SVLOG, "watchdog/current"),
+                        "gphotos": os.path.join(DASH, "gphotos-import.log")}
+                p = logs.get(q.get("name", ""))
+                if not p:
+                    return self.send(404, "unknown log\n", "text/plain")
+                n = min(int(q.get("n", "200")) if q.get("n", "").isdigit() else 200, 2000)
+                return self.send(200, "\n".join(tail_lines(p, n)), "text/plain; charset=utf-8")
+            return self.send(404, "not found\n", "text/plain")
+        except Exception as e:
+            return self.send(500, "error: %r\n" % e, "text/plain")
+
+    def do_POST(self):
+        if not self.allowed():
+            return self.send(403, "tailnet only\n", "text/plain")
+        # custom header: a cross-site page cannot send it without a CORS preflight we never answer
+        if self.headers.get("X-Backup-Dash") != "1":
+            return self.send(400, "missing X-Backup-Dash header\n", "text/plain")
+        path, _, q = self.path.partition("?")
+        if path == "/api/rescan":
+            threading.Thread(target=do_scan, daemon=True).start()
+            return self.send(202, '{"ok":true}', "application/json")
+        if path == "/api/run":
+            ok, msg = manual_run()
+            return self.send(202 if ok else 409, json.dumps({"ok": ok, "msg": msg}), "application/json")
+        if path == "/api/autoretry":
+            set_auto("on=1" in q)
+            threading.Thread(target=retry_tick, daemon=True).start()
+            return self.send(200, '{"ok":true}', "application/json")
+        return self.send(404, "not found\n", "text/plain")
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "status":
+        print(json.dumps(status(), indent=1))
+        return
+    if len(sys.argv) > 1 and sys.argv[1] == "retry-status":
+        print(json.dumps(retry_status(), indent=1))
+        return
+    if len(sys.argv) > 1 and sys.argv[1] == "scan":
+        do_scan()
+        print(json.dumps(_scan, indent=1))
+        return
+    threading.Thread(target=scanner_loop, daemon=True).start()
+    threading.Thread(target=retry_loop, daemon=True).start()
+    srv = ThreadingHTTPServer(("0.0.0.0", PORT), H)
+    print("backup-dash on :%d" % PORT, flush=True)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

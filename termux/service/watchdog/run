@@ -1,0 +1,40 @@
+#!/data/data/com.termux/files/usr/bin/sh
+# Keeps the box alive: wake lock, sshd, adb loopback for `phone`, and the Tailscale tunnel.
+S=127.0.0.1:5555
+while true; do
+  termux-wake-lock
+  pgrep -x sshd >/dev/null || sv up sshd
+  if adb -s $S get-state >/dev/null 2>&1; then adb_state=ok; else adb connect $S >/dev/null 2>&1; adb -s $S get-state >/dev/null 2>&1 && adb_state=reconnected || adb_state=DOWN; fi
+  ts=ok
+  if ! adb -s $S shell 'ip -4 -o addr 2>/dev/null | grep -q "inet 100\."' 2>/dev/null; then
+    ts=DOWN
+    if [ "$adb_state" != DOWN ]; then
+      adb -s $S shell 'am broadcast -a com.tailscale.ipn.CONNECT_VPN -n com.tailscale.ipn/.IPNReceiver' >/dev/null 2>&1
+      sleep 10
+      adb -s $S shell 'ip -4 -o addr 2>/dev/null | grep -q "inet 100\."' 2>/dev/null && ts=reconnected
+    fi
+  fi
+  # Resume the first full iCloud download after a reboot or crash, until it has completed once.
+  ic=-
+  if [ -f "$HOME/.icloudpd/config.env" ] && [ ! -f "$HOME/.icloudpd/initial-done" ]; then
+    if grep -q "All photos and videos have been downloaded" "$HOME/.icloudpd/logs/sync.log" 2>/dev/null; then touch "$HOME/.icloudpd/initial-done"; ic=done
+    elif "$HOME/bin/icloud-sync" status | grep -q RUNNING; then ic=running
+    else "$HOME/bin/icloud-sync" start >/dev/null 2>&1; ic=restarted; fi
+  fi
+  # Keep the iCloud Drive copy going until its first full pass completes.
+  dr=-
+  if rclone listremotes 2>/dev/null | grep -qx "icloud:" && [ ! -f "$HOME/.icloudpd/drive-initial-done" ]; then
+    if "$HOME/bin/drive-sync" status | grep -q RUNNING; then dr=running
+    elif [ "$(cat "$HOME/.icloudpd/drive.exit" 2>/dev/null)" = 0 ]; then touch "$HOME/.icloudpd/drive-initial-done"; dr=done
+    else "$HOME/bin/drive-sync" start >/dev/null 2>&1; dr=restarted; fi
+  fi
+  # Nightly iCloud refresh at 03:xx, once per day.
+  nt=-
+  if [ "$(date +%H)" = 03 ] && [ "$(cat "$HOME/.icloudpd/nightly-started" 2>/dev/null)" != "$(date +%F)" ]; then
+    date +%F > "$HOME/.icloudpd/nightly-started"
+    nohup "$HOME/bin/icloud-nightly" >/dev/null 2>&1 &
+    nt=started
+  fi
+  echo "$(date '+%F %T') mem=$(awk '/MemAvailable/{print int($2/1024)"M"}' /proc/meminfo) adb=$adb_state tailscale=$ts icloud=$ic drive=$dr nightly=$nt"
+  sleep 120
+done

@@ -1,0 +1,4 @@
+#!/data/data/com.termux/files/usr/bin/sh
+# Backup status dashboard + retry engine on :8099 (tailnet + loopback clients only).
+[ -f "$HOME/.config/pocket-vault/vault.conf" ] && . "$HOME/.config/pocket-vault/vault.conf" && export BACKUP_ROOT BACKUP_DASH_PORT
+exec python3 $HOME/bin/backup-dash 2>&1

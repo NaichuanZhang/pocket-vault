@@ -1,0 +1,20 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Personal-data / secret scan
+        run: scripts/check-private.sh --all
+      - name: Shell syntax
+        run: for f in termux/bin/*.sh termux/bin/{icloud-login,icloud-nightly,icloud-sync,drive-login,drive-sync,albums-check} termux/service/*/run install.sh android/build.sh; do bash -n "$f"; done
+      - name: Python syntax + tests
+        run: |
+          python3 -m py_compile termux/bin/icloud_export.py
+          python3 - <<'PY'
+          import ast
+          for f in ["dashboard/backup-dash", "termux/bin/gphotos-import"]:
+              ast.parse(open(f).read(), f)
+          PY
+          python3 -m unittest discover tests -v

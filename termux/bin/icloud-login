@@ -1,0 +1,13 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# One-time (and every ~2 months) Apple ID sign-in. Run interactively: ssh -t phone icloud-login
+set -e
+. "$HOME/bin/icloud-common.sh"
+if [ -z "${APPLE_ID:-}" ]; then
+  read -r -p "Apple ID email: " APPLE_ID
+  read -r -p "Mainland-China Apple ID (iCloud by GCBD)? [y/N] " cn
+  [ "$cn" = y ] && DOMAIN=cn || DOMAIN=com
+  printf 'APPLE_ID=%q\nDOMAIN=%s\n' "$APPLE_ID" "$DOMAIN" > "$CONF"; chmod 600 "$CONF"
+fi
+echo "Signing in as $APPLE_ID (domain $DOMAIN). Enter your password and the 2FA code when asked."
+run_icloudpd --auth-only
+echo "Login saved. Start the download with: icloud-sync start"

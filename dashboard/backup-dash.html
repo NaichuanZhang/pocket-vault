@@ -1,0 +1,286 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Backup Status</title>
+<style>
+:root{--bg:#0f1115;--card:#171a21;--line:#262a33;--fg:#e9ebee;--mut:#9aa2ae;--ok:#3fb950;--warn:#e3b341;--bad:#ff6b61;--run:#58a6ff;--acc:#a371f7}
+*{box-sizing:border-box;min-width:0}
+html,body{overflow-x:hidden}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC",sans-serif;-webkit-text-size-adjust:100%}
+main{max-width:720px;margin:0 auto;padding:14px 14px 40px;display:grid;gap:14px}
+.top{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.top h1{font-size:18px;margin:0;width:100%}
+.top button{flex:1 1 0}
+.top .meta{width:100%;color:var(--mut);font-size:12px}
+button{background:#232833;color:var(--fg);border:1px solid #333a46;border-radius:10px;padding:8px 12px;font:inherit;font-size:13px;cursor:pointer}
+button:active{background:#2c3340}
+button.primary{background:#2f6feb;border-color:#2f6feb;color:#fff;font-weight:650}
+button.primary:disabled,button:disabled{opacity:.55}
+.hero button{margin-top:12px;width:100%;padding:11px}
+.hero{border-radius:16px;padding:16px;border:1px solid}
+.hero.ok{background:#3fb9501a;border-color:#3fb95055}
+.hero.warn{background:#e3b3411a;border-color:#e3b34155}
+.hero.bad{background:#ff6b611a;border-color:#ff6b6155}
+.hero .big{font-size:20px;font-weight:700;margin-bottom:4px}
+.hero ul{margin:8px 0 0;padding-left:20px}
+.hero li{margin:4px 0}
+.hero .how{color:var(--mut);font-size:13px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px}
+.card h2{font-size:12px;margin:0 0 10px;color:var(--mut);font-weight:700;text-transform:uppercase;letter-spacing:.05em}
+.job{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;padding:12px 0;border-top:1px solid var(--line)}
+.job:first-of-type{border-top:0;padding-top:2px}
+.job .ic{font-size:24px;line-height:1;grid-row:span 3;padding-top:2px}
+.job .name{font-weight:650;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.job .what{color:var(--mut);font-size:13px}
+.job .now{font-size:14px}
+.tag{font-size:12px;font-weight:700;padding:1px 9px;border-radius:999px;border:1px solid currentColor;white-space:nowrap}
+.ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}.run{color:var(--run)}.mut{color:var(--mut)}
+.stats{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}
+.stat{background:#1d212a;border-radius:12px;padding:10px 12px}
+.stat .v{font-size:20px;font-weight:700}
+.stat .l{font-size:12px;color:var(--mut)}
+.bar{height:10px;background:#262b35;border-radius:5px;overflow:hidden;margin:6px 0 2px}
+.bar>i{display:block;height:100%;background:var(--acc)}
+.cal{display:grid;grid-template-columns:repeat(7,1fr);gap:5px;margin-top:4px}
+.cal div{aspect-ratio:1;border-radius:6px;display:flex;align-items:center;justify-content:center;font-size:11px;color:#0f1115;font-weight:700}
+.c-ok{background:var(--ok)}.c-bad{background:var(--bad)}.c-warn{background:var(--warn)}.c-run{background:var(--run)}.c-none{background:#2a2f3a;color:var(--mut)!important}
+.legend{display:flex;gap:12px;flex-wrap:wrap;font-size:12px;color:var(--mut);margin-top:8px}
+.legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:4px;vertical-align:-1px}
+.row{display:flex;justify-content:space-between;gap:10px;padding:8px 0;border-top:1px solid var(--line);font-size:14px}
+.row:first-child{border-top:0}
+.row .r{text-align:right;flex:none}
+.run-item{padding:10px 0;border-top:1px solid var(--line)}
+.run-item:first-child{border-top:0}
+.run-item .h{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.steps{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
+.steps span{font-size:12px;padding:2px 8px;border-radius:8px;background:#1d212a}
+details{border-top:1px solid var(--line)}
+details:first-child{border-top:0}
+summary{cursor:pointer;padding:10px 0;list-style:none}
+summary::-webkit-details-marker{display:none}
+summary::after{content:"›";float:right;color:var(--mut);transition:transform .15s}
+details[open]>summary::after{transform:rotate(90deg)}
+.files{margin:0 0 10px;padding:0;list-style:none;font:12px/1.5 ui-monospace,Menlo,monospace;color:var(--mut)}
+.files li{overflow-wrap:anywhere;padding:1px 0}
+.sub{font-size:13px;color:var(--mut)}
+pre{background:#0b0d11;border:1px solid var(--line);border-radius:10px;padding:10px;max-height:50vh;overflow:auto;font:11px/1.45 ui-monospace,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0 0}
+.tabs{display:flex;gap:6px;flex-wrap:wrap}
+.tabs button{padding:6px 10px;font-size:12px}
+.tabs button.on{border-color:var(--acc);color:var(--acc)}
+.tech{font-size:12px;color:var(--mut);margin-top:6px;overflow-wrap:anywhere}
+code{font:12px ui-monospace,Menlo,monospace;background:#232833;padding:1px 5px;border-radius:5px;overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<main>
+  <div class="top">
+    <h1>📱 Phone backups</h1>
+    <button id="topRun" class="primary" onclick="runNow(this)">🔁 Retry backup now</button>
+    <button onclick="load()">Refresh</button>
+    <div class="meta" id="meta">Loading…</div>
+  </div>
+
+  <section id="hero"></section>
+
+  <section class="card"><h2>What runs on this phone</h2><div id="jobs"></div></section>
+
+  <section class="card"><h2>Nightly backup — last 4 weeks</h2>
+    <div class="sub">Every night at 3 AM the phone copies anything new from iCloud. Each square is one night.</div>
+    <div class="cal" id="cal"></div>
+    <div class="legend"><span><i class="c-ok"></i>worked</span><span><i class="c-bad"></i>failed or skipped</span><span><i class="c-warn"></i>partly worked</span><span><i class="c-none"></i>before backups started</span></div>
+  </section>
+
+  <section class="card"><h2>What's backed up</h2><div class="stats" id="stats"></div><div id="space" style="margin-top:12px"></div></section>
+
+  <section class="card"><h2>Retries</h2><div id="retry"></div></section>
+
+  <section class="card"><h2>Recent nightly runs</h2><div id="runs"></div></section>
+
+  <section class="card"><h2>What changed in the backup</h2>
+    <div class="sub">The phone checks the backup folder every 10 minutes and lists files that were added, removed or changed. Tap an entry for file names.</div>
+    <button style="margin-top:10px;width:100%" onclick="rescan(this)">Check files now</button>
+    <div id="changes" style="margin-top:6px"></div></section>
+
+  <section class="card"><h2>Sign-ins that expire</h2>
+    <div class="sub">Apple makes these sign-ins expire. When one runs out, that backup stops until you sign in again from a computer.</div>
+    <div id="logins" style="margin-top:6px"></div></section>
+
+  <section class="card"><h2>Phone uptime</h2><div id="uptime"></div></section>
+
+  <section class="card"><h2>Raw logs (for troubleshooting)</h2>
+    <div class="tabs" id="logtabs"></div><pre id="log">…</pre></section>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const B=n=>{if(n==null)return"–";const s=n<0?"-":"";n=Math.abs(n);const u=["bytes","KB","MB","GB","TB"];let i=0;while(n>=1024&&i<4){n/=1024;i++}return s+(i?n.toFixed(n<10?1:0):n)+" "+u[i]};
+const N=n=>n==null?"–":Number(n).toLocaleString("en-US");
+const plural=(n,w)=>`${N(n)} ${w}${n==1?"":"s"}`;
+function ago(t){if(!t)return"never";const s=(Date.now()-new Date(t))/1000;if(s<60)return"just now";if(s<3600)return Math.round(s/60)+" min ago";if(s<86400)return plural(Math.round(s/3600),"hour")+" ago";return plural(Math.round(s/86400),"day")+" ago"}
+function span(sec){sec=Math.round(sec);if(sec<90)return sec+" seconds";if(sec<5400)return Math.round(sec/60)+" minutes";if(sec<172800)return Math.round(sec/3600)+" hours";return (sec/86400).toFixed(1)+" days"}
+const fmtDay=d=>new Date(d+"T12:00:00").toLocaleDateString("en-US",{weekday:"short",month:"short",day:"numeric"});
+const fmtTime=t=>new Date(t).toLocaleString("en-US",{month:"short",day:"numeric",hour:"numeric",minute:"2-digit"});
+const localTs=s=>{const d=new Date(s.replace(" ","T"));return isNaN(d)?s:d.toLocaleString("en-US",{weekday:"short",month:"short",day:"numeric",hour:"numeric",minute:"2-digit"})};
+let curLog="nightly";
+
+function render(s){
+  const wd=s.watchdog,last=wd.last||{},nl=s.nightly,r0=nl.runs[0],ph=s.photos,dr=s.drive,areas=s.scan.areas||{};
+  const rt=s.retry||{},inc=rt.incident;
+  const sv=Object.fromEntries(s.services.map(x=>[x.name,x]));
+  $("meta").textContent=`Updated ${new Date(s.generated_at).toLocaleTimeString("en-US",{hour:"numeric",minute:"2-digit"})} · refreshes every 30 s`;
+
+  // ---------- plain-language problems
+  const probs=[];
+  if(nl.missed_since_ok.length) probs.push({lvl:(wd.gaps.length||rt.next_at||rt.active)?"warn":"bad",t:`The nightly backup didn't run on ${nl.missed_since_ok.slice(-5).map(fmtDay).join(", ")}.`,
+    how:(wd.gaps.length?"The phone was switched off or unreachable then. ":"")+(rt.active?"A catch-up backup is running now.":rt.next_at?`It will catch up automatically at ${localTs(rt.next_at)}.`:"Tap “Retry backup now” to catch up.")});
+  if(inc&&inc.blocked=="sign-in") probs.push({lvl:"bad",t:"The backup failed because an iCloud sign-in expired.",how:"Automatic retries are paused because they can't fix this. Sign in again from a computer (see “Sign-ins that expire”), then tap “Run backup now”."});
+  else if(inc&&inc.gave_up) probs.push({lvl:"bad",t:`Automatic retries gave up after ${inc.attempts.length} tries.`,how:"Look at the nightly log at the bottom, then tap “Run backup now”."});
+  if(r0&&["failed","incomplete","partial"].includes(r0.status)) probs.push({lvl:"bad",t:"The last nightly backup didn't finish properly.",how:rt.active?"A retry is running now.":rt.next_at?`It will be retried automatically at ${localTs(rt.next_at)}.`:"Open “Recent nightly runs” below to see which step failed."});
+  if(wd.age_s==null||wd.age_s>600) probs.push({lvl:"bad",t:"The background helper on the phone has stopped.",how:"Open Termux once; it restarts on its own."});
+  if(last.adb=="DOWN") probs.push({lvl:"warn",t:"Remote control of the phone is off (it always turns off after a restart).",how:"Plug the phone into the Mac with USB for a moment to turn it back on."});
+  s.logins.forEach(l=>{if(l.expires_in_days<7)probs.push({lvl:l.expires_in_days<2?"bad":"warn",t:`The ${l.name.includes("Drive")?"iCloud Drive":"iCloud Photos"} sign-in ${l.expires_in_days<0?"has expired":"expires in "+plural(Math.max(0,Math.round(l.expires_in_days)),"day")}.`,how:`Run ${l.fix} from a computer and approve on your iPhone.`})});
+  if(dr.last_exit&&dr.last_exit!="0") probs.push({lvl:"bad",t:"The last iCloud Drive copy ended with an error.",how:"See the “drive” log at the bottom."});
+  if(s.storage.free<20*2**30) probs.push({lvl:"warn",t:"The phone is almost out of space.",how:`Only ${B(s.storage.free)} left.`});
+  const worst=probs.some(p=>p.lvl=="bad")?"bad":probs.length?"warn":"ok";
+  $("hero").innerHTML=`<div class="hero ${worst}"><div class="big">${worst=="ok"?"✅ Everything is backed up":worst=="warn"?"⚠️ Backups are working, a few things need a look":"⛔ Something needs your attention"}</div>
+   <div class="how">Last successful nightly backup: <b>${nl.last_ok?fmtDay(nl.last_ok):"never"}</b> · next one: <b>${localTs(nl.next_run_local)}</b></div>
+   ${probs.length?`<ul>${probs.map(p=>`<li><span class="${p.lvl}">${esc(p.t)}</span><br><span class="how">${esc(p.how)}</span></li>`).join("")}</ul>`:""}
+   ${(inc||rt.active||(r0&&r0.status!="ok"))?runBtn(rt,inc&&inc.blocked=="sign-in"?"🔁 I signed in — retry now":"🔁 Retry backup now"):""}</div>`;
+  const tb=$("topRun"); if(tb){tb.disabled=!!rt.active; tb.textContent=rt.active?"⏳ Backup running…":"🔁 Retry backup now";}
+
+  // ---------- jobs
+  const tag=(c,t)=>`<span class="tag ${c}">${t}</span>`;
+  const job=(ic,name,state,what,now,tech="")=>`<div class="job"><div class="ic">${ic}</div><div class="name">${name} ${state}</div><div class="what">${what}</div><div class="now">${now}${tech?`<div class="tech">${tech}</div>`:""}</div></div>`;
+  let j="";
+  const nlTag=!r0?tag("mut","not run yet"):r0.status=="running"?tag("run","running now"):r0.status=="ok"&&!nl.missed_days.length?tag("ok","working"):r0.status=="ok"?tag("warn","missed nights"):tag("bad","failed");
+  j+=job("🌙","Nightly iCloud backup",nlTag,"Every night at 3 AM: copies new photos, iCloud Drive files, contacts, calendars, reminders and notes.",
+    (r0?`Last ran ${localTs(r0.start)}: <b class="${r0.status=="ok"?"ok":r0.status=="running"?"run":"bad"}">${r0.status=="ok"?"worked":r0.status=="running"?"running now…":r0.status}</b>${r0.status=="running"?"":`, took ${span(r0.duration_s||0)}${r0.downloaded?`, ${plural(r0.downloaded,"new photo")}`:", no new photos"}`}.`:"Hasn't run yet.")+retryLine(rt)+`<div style="margin-top:8px">${runBtn(rt,inc?"🔁 Retry now":"▶ Run backup now")}</div>`);
+  const phF=areas["iCloud-Photos"];
+  j+=job("🖼️","iCloud Photos",ph.running_pid?tag("run","copying now"):ph.recent_errors.length?tag("warn","errors"):tag("ok","up to date"),
+    "Keeps a full copy of your iCloud photo library on this phone.",
+    `${phF?`<b>${N(phF.files)}</b> files (${B(phF.bytes)}) saved. `:""}${ph.initial_done?"First full copy finished.":"<span class='warn'>First full copy still in progress.</span>"}`);
+  const drF=areas["iCloud-Drive"];
+  j+=job("📁","iCloud Drive",dr.running_pid?tag("run","copying now"):(dr.last_exit&&dr.last_exit!="0")?tag("bad","error"):tag("ok","up to date"),
+    "Copies your iCloud Drive files. Nothing is ever deleted from iCloud; older versions of changed files are kept.",
+    `${drF?`<b>${N(drF.files)}</b> files (${B(drF.bytes)}) saved. `:""}${dr.error_count?`<span class="warn">${plural(dr.error_count,"error")} in the log.</span>`:"No errors."}`);
+  const gp=s.gphotos||{zips:[],totals:{}},gt=gp.totals||{},gz=gp.zips||[],gpF=areas["Google-Photos"];
+  const gDown=gz.filter(z=>z.downloading),gFail=gz.filter(z=>z.state=="failed");
+  const gTag=gp.running?tag("run","importing now"):gDown.length?tag("run","downloading"):gFail.length?tag("bad","problem"):gt.imported?tag("ok","imported"):tag("mut","waiting for export");
+  const gNow=gp.running?`Unpacking the Google Takeout zip now… <span class="sub">${esc((gp.log_tail||[]).slice(-1)[0]||"")}</span>`:
+    gDown.length?`Download in progress: ${gDown.map(z=>B(z.bytes)).join(", ")} so far. It starts unpacking 2 minutes after the download finishes.`:
+    gFail.length?`<span class="bad">${esc(gFail.map(z=>(gp.imports[z.path]||{}).error||"failed").join("; "))}</span>`:
+    gt.media?`<b>${N(gt.imported)}</b> new photos/videos saved (${B(gt.imported_bytes)}). ${N(gt.dup_icloud)} were already in your iCloud copy, ${N(gt.dup_takeout)} were album duplicates, so they weren't saved twice.`:
+    `Waiting for Google's export email. Open the download link <b>in Firefox on this phone</b>; the file lands in Downloads and is picked up automatically.`;
+  j+=job("🟦","Google Photos (one-time move)",gTag,"Copies your Google Photos library to this phone from a Google Takeout export. Nothing is deleted from Google.",
+    gNow+(gpF?`<div class="tech">On this phone: ${N(gpF.files)} files · ${B(gpF.bytes)}</div>`:""));
+  const c=(r0&&r0.counts)||{}, d0=s.data.snapshots[0];
+  const cnt=[c.contacts&&plural(c.contacts.count,"contact"),c.calendar&&plural(c.calendar.events,"calendar event"),c.reminders&&plural(Object.values(c.reminders).reduce((a,b)=>a+b,0),"reminder"),c.notes&&plural(c.notes.exported,"note")].filter(Boolean).join(" · ");
+  j+=job("📇","Contacts, calendar, reminders & notes",d0?(c.notes&&c.notes.failed?tag("warn",c.notes.failed+" note failed"):tag("ok","saved")):tag("warn","none yet"),
+    "Saves a dated snapshot every night and keeps the last 14.",
+    d0?`Latest snapshot: <b>${fmtDay(d0.date)}</b>${cnt?` — ${cnt}`:""}. ${plural(s.data.snapshots.length,"snapshot")} kept.`:"No snapshot yet.");
+  const wdOk=wd.age_s!=null&&wd.age_s<=600;
+  j+=job("🩺","Background helper",wdOk?tag("ok","running"):tag("bad","stopped"),
+    "Checks every 2 minutes that everything is alive, and starts the nightly backup.",
+    wdOk?`Last check ${ago(last.t)}.`:`Last check ${ago(last&&last.t)}.`,
+    `Remote control (adb): ${last.adb=="DOWN"?"<span class='warn'>off</span>":"on"} · Tailscale: ${last.tailscale=="DOWN"?"<span class='warn'>down</span>":"connected"} · free memory ${esc(last.mem||"–")}`);
+  j+=job("🔑","Remote login (SSH)",sv.sshd&&sv.sshd.state=="run"?tag("ok","on"):tag("bad","off"),
+    "Lets your computers connect to this phone over SSH (port 8022).",
+    sv.sshd&&sv.sshd.state=="run"?`On for ${span(sv.sshd.uptime_s)}.`:"Not running.");
+  $("jobs").innerHTML=j;
+
+  // ---------- retry section
+  $("retry").innerHTML=`<div class="sub">If a nightly backup fails or a night is missed (phone off), the phone tries again by itself after <b>10 min, 30 min, 2 h and 6 h</b>, then stops and asks you. It does <b>not</b> retry sign-in problems (only you can fix those) and never starts between 2:30 and 4:30 AM, when the normal nightly backup runs. Re-running is safe: it only copies what's missing and never deletes anything from iCloud.</div>
+   <div style="display:flex;gap:8px;margin:12px 0 4px"><span style="flex:1;display:grid">${runBtn(rt,"🔁 Retry backup now")}</span>
+   <button style="flex:1" onclick="toggleAuto(${!rt.auto})">Auto-retry: <b class="${rt.auto?"ok":"warn"}">${rt.auto?"on":"off"}</b></button></div>
+   ${rt.history&&rt.history.length?rt.history.slice(0,8).map(h=>{const res=h.result=="ok"?`<span class="ok">✓ worked</span>`:h.result=="running"?`<span class="run">running…</span>`:h.result=="-"?"":`<span class="bad">✗ ${esc(h.result)}</span>`;
+     const what=h.trigger=="manual"?"You started a backup":h.trigger.startsWith("auto retry")?`Automatic retry ${esc(h.trigger.replace("auto retry ",""))}`:h.trigger=="resolved"?"Problem cleared":h.trigger.startsWith("auto-retry")?`You turned ${esc(h.trigger)}`:esc(h.trigger);
+     return `<div class="row"><div>${what}<div class="sub">${localTs(h.at)}${h.trigger.startsWith("auto retry")?" · "+esc(h.reason):""}</div></div><div class="r">${res}</div></div>`}).join(""):"<div class='sub' style='margin-top:6px'>No retries so far.</div>"}`;
+
+  // ---------- calendar 28 days, Monday-aligned rows
+  const byDay={}; nl.runs.forEach(r=>{const k=r.start.slice(0,10);if(!byDay[k]||r.status=="ok")byDay[k]=r.status});
+  nl.missed_days.forEach(d=>byDay[d]=byDay[d]||"missed");
+  const first=nl.runs.length?nl.runs[nl.runs.length-1].start.slice(0,10):null;
+  const today=new Date(s.phone_local_time.slice(0,10)+"T12:00:00");let cal="";
+  ["M","T","W","T","F","S","S"].forEach(x=>cal+=`<div class="mut" style="aspect-ratio:auto;color:var(--mut)">${x}</div>`);
+  const start=new Date(today);start.setDate(start.getDate()-27);const pad=(start.getDay()+6)%7;start.setDate(start.getDate()-pad);
+  for(let d=new Date(start);d<=today;d.setDate(d.getDate()+1)){const k=d.toISOString().slice(0,10),v=byDay[k];
+    const cls=v?{ok:"c-ok",failed:"c-bad",incomplete:"c-bad",missed:"c-bad",partial:"c-warn",running:"c-run"}[v]:"c-none";
+    cal+=`<div class="${cls}" title="${fmtDay(k)}: ${v||"no backup yet"}">${d.getDate()}</div>`}
+  $("cal").innerHTML=cal;
+
+  // ---------- stats
+  const tot=Object.values(areas).reduce((a,x)=>a+x.bytes,0);
+  $("stats").innerHTML=[[phF?N(phF.files):"–","photos & videos",phF?B(phF.bytes):""],[drF?N(drF.files):"–","iCloud Drive files",drF?B(drF.bytes):""],
+    [c.contacts?N(c.contacts.count):"–","contacts",""],[c.notes?N(c.notes.exported):"–","notes",""]]
+    .map(([v,l,x])=>`<div class="stat"><div class="v">${v}</div><div class="l">${l}${x?" · "+x:""}</div></div>`).join("");
+  const st=s.storage;
+  $("space").innerHTML=st.total?`<div class="sub">Phone storage: backups use <b style="color:var(--fg)">${B(tot)}</b>, <b style="color:var(--fg)">${B(st.free)}</b> free of ${B(st.total)}</div><div class="bar"><i style="width:${(100*(st.total-st.free)/st.total).toFixed(1)}%"></i></div>`:"";
+
+  // ---------- runs
+  const stepName={photos:"Photos",drive:"iCloud Drive",data:"Contacts & notes"};
+  $("runs").innerHTML=nl.runs.length?nl.runs.slice(0,10).map((r,i)=>`<div class="run-item"><div class="h"><b>${localTs(r.start)}</b>
+    <span class="${r.status=="ok"?"ok":r.status=="running"?"run":"bad"}">${r.status=="ok"?"✓ worked":r.status=="running"?"running…":"✗ "+r.status}</span></div>
+    <div class="sub">Took ${span(r.duration_s||0)} · ${r.downloaded?plural(r.downloaded,"new photo"):"no new photos"}</div>
+    <div class="steps">${["photos","drive","data"].map(k=>{const x=r.steps[k];return `<span class="${x?x.ok?"ok":"bad":"mut"}">${x?x.ok?"✓":"✗":"–"} ${stepName[k]}</span>`}).join("")}</div>
+    ${r.errors.length?`<div class="tech bad">${r.errors.slice(0,3).map(esc).join("<br>")}</div>`:""}
+    ${i==0&&!["ok","running"].includes(r.status)?`<div style="margin-top:8px">${runBtn(s.retry||{},"🔁 Retry this backup")}</div>`:""}</div>`).join(""):"<div class='sub'>No nightly runs yet.</div>";
+
+  // ---------- logins
+  $("logins").innerHTML=s.logins.map(l=>{const d=Math.round(l.expires_in_days),c=d<2?"bad":d<7?"warn":"ok";
+    return `<div class="row"><div>${l.name.includes("Drive")?"📁 iCloud Drive":"🖼️ iCloud Photos"}<div class="sub">renew with <code>${esc(l.fix)}</code></div></div><div class="r ${c}"><b>${d<0?"expired":(l.approx?"about ":"")+plural(d,"day")}</b><div class="sub">left</div></div></div>`}).join("")||"<div class='sub'>No sign-ins found.</div>";
+
+  // ---------- uptime
+  $("uptime").innerHTML=`<div class="sub">Times in the last 3 days when the phone was off or not responding for more than 10 minutes. Backups can't run during these.</div>`+
+    (wd.gaps.length?wd.gaps.slice().reverse().map(g=>`<div class="row"><div>${fmtTime(g.from)} → ${fmtTime(g.to)}</div><div class="r warn">${span(g.minutes*60)}</div></div>`).join(""):"<div class='row ok'>No outages 🎉</div>");
+}
+
+function runBtn(rt,label){return rt.active?`<button class="primary" disabled>⏳ Backup running…</button>`:`<button class="primary" onclick="runNow(this)">${label||"🔁 Retry backup now"}</button>`}
+function retryLine(rt){
+  const inc=rt.incident;
+  if(rt.active)return `<div class="tech run">A backup is running right now.</div>`;
+  if(!inc)return rt.auto?"":`<div class="tech warn">Automatic retry is off.</div>`;
+  if(inc.blocked=="sign-in")return `<div class="tech bad">Not retrying: needs you to sign in to iCloud again.</div>`;
+  if(inc.gave_up)return `<div class="tech bad">Gave up after ${inc.attempts.length} automatic tries.</div>`;
+  if(!rt.auto)return `<div class="tech warn">Needs a re-run, but automatic retry is off.</div>`;
+  return rt.next_at?`<div class="tech">🔁 Will retry automatically at <b style="color:var(--fg)">${localTs(rt.next_at)}</b> (try ${inc.attempts.length+1} of ${rt.policy.delays_s.length}).</div>`:"";
+}
+async function runNow(b){
+  // two-tap confirm (Android WebView has no confirm() dialog by default)
+  if(b.dataset.armed!="1"){b.dataset.armed="1";const t=b.textContent;b.textContent="Tap again to start the backup";setTimeout(()=>{if(b.dataset.armed=="1"){b.dataset.armed="";b.textContent=t}},4000);return}
+  b.dataset.armed="";b.disabled=true;b.textContent="Starting…";
+  const r=await fetch("api/run",{method:"POST",headers:{"X-Backup-Dash":"1"}});const j=await r.json().catch(()=>({}));
+  b.textContent=r.ok?"✓ Started":"✗ "+(j.msg||"Could not start");setTimeout(load,r.ok?3000:4000)}
+async function toggleAuto(on){await fetch("api/autoretry?on="+(on?1:0),{method:"POST",headers:{"X-Backup-Dash":"1"}});setTimeout(load,1500)}
+function describe(e){
+  let add=0,rem=0,mod=0,ab=0,rb=0;
+  Object.values(e.areas).forEach(a=>{if(a.added){add+=a.added.count;ab+=a.added.bytes}if(a.removed){rem+=a.removed.count;rb+=a.removed.bytes}if(a.modified)mod+=a.modified.count});
+  if(e.kind=="baseline")return {t:`Started tracking: ${plural(add,"file")} (${B(ab)}) already in the backup`,c:"mut"};
+  const p=[];if(add)p.push(`<span class="ok">${plural(add,"file")} added (${B(ab)})</span>`);if(rem)p.push(`<span class="bad">${plural(rem,"file")} removed (${B(rb)})</span>`);if(mod)p.push(`<span class="warn">${plural(mod,"file")} changed</span>`);
+  return {t:p.join(", ")};
+}
+const areaName={"Google-Photos":"Google Photos","iCloud-Photos":"Photos","iCloud-Drive":"iCloud Drive","iCloud-Drive-archive":"Old versions of Drive files","iCloud-Data":"Contacts / calendar / notes snapshots","(root)":"Backup folder"};
+async function loadChanges(){
+  const ch=await (await fetch("api/changes")).json();
+  $("changes").innerHTML=ch.length?ch.slice(0,30).map(e=>{const d=describe(e);
+    const body=e.kind=="baseline"?"":Object.entries(e.areas).map(([a,x])=>["added","removed","modified"].filter(k=>x[k]&&x[k].count).map(k=>
+      `<div class="sub" style="margin-top:4px"><b>${esc(areaName[a]||a)}</b> — ${({added:"added",removed:"removed",modified:"changed"})[k]} ${N(x[k].count)}</div><ul class="files">${x[k].sample.slice(0,20).map(([p,b])=>`<li>${esc(p.replace(/^[^/]+\//,""))} · ${B(Math.abs(b))}</li>`).join("")}${x[k].count>20?`<li>…and ${N(x[k].count-Math.min(20,x[k].sample.length))} more</li>`:""}</ul>`).join("")).join("");
+    return body?`<details><summary><div class="sub">${fmtTime(e.at)}</div>${d.t}</summary>${body}</details>`:`<div class="row"><div><div class="sub">${fmtTime(e.at)}</div><span class="${d.c||""}">${d.t}</span></div></div>`}).join(""):"<div class='sub'>No checks yet.</div>";
+}
+async function loadLog(name){
+  curLog=name;
+  const label={nightly:"Nightly backup",watchdog:"Background helper",drive:"iCloud Drive",photos:"Photos",gphotos:"Google Photos"};
+  $("logtabs").innerHTML=Object.keys(label).map(n=>`<button class="${n==name?"on":""}" onclick="loadLog('${n}')">${label[n]}</button>`).join("");
+  const t=await (await fetch("api/log?name="+name+"&n=200")).text();
+  $("log").textContent=t||"(empty)"; $("log").scrollTop=1e9;
+}
+async function load(){
+  try{render(await (await fetch("api/status")).json())}catch(e){$("hero").innerHTML=`<div class="hero bad"><div class="big">⛔ Can't reach the backup service</div><div class="how">${esc(e)}</div></div>`}
+  loadChanges().catch(()=>{}); loadLog(curLog).catch(()=>{});
+}
+async function rescan(b){b.disabled=true;b.textContent="Checking…";await fetch("api/rescan",{method:"POST",headers:{"X-Backup-Dash":"1"}});setTimeout(()=>{load();b.disabled=false;b.textContent="Check files now"},15000)}
+load(); setInterval(load,30000);
+</script>
+</body>
+</html>

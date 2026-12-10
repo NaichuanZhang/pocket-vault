@@ -1,0 +1,21 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# iCloud Drive sign-in for rclone (first time, and every ~30 days). Run: ssh -t phone drive-login
+set -e
+. "$HOME/.icloudpd/config.env" 2>/dev/null || true
+if rclone listremotes | grep -qx 'icloud:'; then
+  echo "Re-approving existing iCloud Drive login for ${APPLE_ID:-your Apple ID}."
+  echo "Enter the 2FA code from your iPhone when asked (type 'sms' for a text message)."
+  rclone config reconnect icloud:
+else
+  : "${APPLE_ID:?run icloud-login first, or set APPLE_ID}"
+  echo "Setting up iCloud Drive for $APPLE_ID."
+  echo "1) Enter your normal Apple ID password (not an app-specific password)."
+  echo "2) Enter the 2FA code that appears on your iPhone."
+  read -r -s -p "Apple ID password: " pw; echo
+  rclone config create icloud iclouddrive apple_id "$APPLE_ID" password "$pw" service drive --obscure
+  unset pw
+fi
+date +%s > "$HOME/.icloudpd/drive-login-at"
+echo; echo "Checking access..."
+rclone lsd icloud: --max-depth 1 | head -20
+echo "Login saved. Start the backup with: drive-sync start"

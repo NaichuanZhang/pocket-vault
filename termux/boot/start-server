@@ -1,0 +1,6 @@
+#!/data/data/com.termux/files/usr/bin/sh
+# Termux:Boot entry: keep CPU awake and bring up runit-managed services.
+H=/data/data/com.termux/files/home
+termux-wake-lock
+. /data/data/com.termux/files/usr/etc/profile.d/start-services.sh
+echo "boot $(date '+%F %T')" >> "$H/boot.log"

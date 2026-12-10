@@ -1,0 +1,9 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# List Hidden + Recently Deleted photo albums (read-only), results in ~/.icloudpd/albums-*.txt
+. "$HOME/bin/icloud-common.sh"
+: > "$STATE/albums-done.txt"
+for a in "Hidden" "Recently Deleted"; do
+  f="$STATE/albums-$(echo "$a" | tr ' ' '_').txt"
+  run_icloudpd --album "$a" --only-print-filenames --folder-structure '{:%Y/%m}' > "$f" 2>&1
+  echo "$a rc=$?" >> "$STATE/albums-done.txt"
+done

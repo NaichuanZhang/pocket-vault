@@ -1,0 +1,36 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# drive-sync start|stop|status|log|once - one-way iCloud Drive -> phone copy. Never writes to iCloud.
+[ -f "$HOME/.config/pocket-vault/vault.conf" ] && . "$HOME/.config/pocket-vault/vault.conf"
+BACKUP_ROOT=${BACKUP_ROOT:-/storage/emulated/0/Backup}
+DEST=$BACKUP_ROOT/iCloud-Drive
+ARCHIVE=$BACKUP_ROOT/iCloud-Drive-archive
+STATE=$HOME/.icloudpd; LOG=$STATE/logs/drive.log; PID=$STATE/drive.pid; EXIT=$STATE/drive.exit
+mkdir -p "$DEST" "$ARCHIVE" "$STATE/logs"
+running() { [ -f "$PID" ] && kill -0 "$(cat "$PID")" 2>/dev/null; }
+# copy (not sync): files deleted in iCloud stay on the phone; overwritten versions go to ARCHIVE/<date>
+run_copy() {
+  rclone copy icloud: "$DEST" --backup-dir "$ARCHIVE/$(date +%F)" \
+    --transfers 4 --checkers 8 --retries 5 --low-level-retries 10 \
+    --stats 1m --stats-one-line --log-level INFO --log-file "$LOG"
+}
+case "${1:-status}" in
+  start)
+    running && { echo "already running (pid $(cat "$PID"))"; exit 0; }
+    rclone listremotes | grep -qx 'icloud:' || { echo "not logged in; run: ssh -t phone drive-login"; exit 1; }
+    termux-wake-lock
+    rm -f "$EXIT"
+    nohup "$0" _bg >/dev/null 2>&1 &
+    echo $! > "$PID"; echo "started (pid $!), log: $LOG" ;;
+  _bg) run_copy; echo $? > "$EXIT" ;;
+  once) run_copy; rc=$?; echo $rc > "$EXIT"; exit $rc ;;
+  stop) running && { pkill -P "$(cat "$PID")"; kill "$(cat "$PID")" 2>/dev/null; echo stopped; } || echo "not running" ;;
+  log) tail -n "${2:-20}" "$LOG" ;;
+  status)
+    if running; then echo "state:   RUNNING (pid $(cat "$PID"))"
+    elif [ -f "$EXIT" ]; then echo "state:   idle (last run exit=$(cat "$EXIT"))"; else echo "state:   idle"; fi
+    if [ -f "$STATE/drive-login-at" ]; then echo "login:   $(( ( $(date +%s) - $(cat "$STATE/drive-login-at") ) / 86400 )) days ago (re-approve every 30)"; else echo "login:   not logged in"; fi
+    echo "files:   $(find "$DEST" -type f | wc -l)   size: $(du -sh "$DEST" 2>/dev/null | cut -f1)   free: $(df -h "$DEST" | awk 'NR==2{print $4}')"
+    echo "errors:  $(grep -c ' ERROR ' "$LOG" 2>/dev/null)"
+    echo "last:    $(grep -E 'Transferred|ERROR|Copied' "$LOG" 2>/dev/null | tail -1 | cut -c1-160)" ;;
+  *) echo "usage: drive-sync start|stop|status|log [n]|once"; exit 2 ;;
+esac
