@@ -1,7 +1,8 @@
-"""10-year cumulative cost of keeping a photo library, three ways. Writes docs/img/cost-10yr.png.
+"""Money saved over 10 years by pocket-vault, by library size. Writes docs/img/cost-10yr.png.
 
-Assumptions are the constants below and are printed on the chart. Change them for your own library:
-    python3 docs/cost_10yr.py
+saved(size) = 10 years of the cheapest cloud plan that fits `size`  -  10 years of pocket-vault at `size`
+pocket-vault = S3 Deep Archive storage + index in S3 Standard + one-time upload + phone power.
+All assumptions are the constants below and are printed on the chart. Run:  python3 docs/cost_10yr.py
 """
 import os
 
@@ -12,42 +13,41 @@ import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.lines import Line2D
 
-START_GB = 45          # library today (iCloud + Google, before dedupe)
-GROWTH_GB_YR = 10      # new photos/videos per year
 YEARS = 10
-GOOGLE_ONE_YR = 1.99 * 12               # 100 GB plan, kept as-is
-ICLOUD_TIERS = [(5, 0), (50, 0.99 * 12), (200, 2.99 * 12), (2000, 9.99 * 12)]
-DA_GB_MO = 0.00099                      # S3 Glacier Deep Archive, us-west-2
-INDEX_YR = 0.2 * 0.023 * 12             # 0.2 GB index in S3 Standard
-UPLOAD_ONCE = 0.50                      # first-upload PUT requests
-PHONE_W, KWH = 2.5, 0.30                # phone on the charger 24/7, $/kWh
+YOU_GB = 45                      # marked on the chart: library today
+ICLOUD = [(5, 0), (50, 0.99), (200, 2.99), (2000, 9.99), (6000, 29.99)]       # (GB, $/month)
+GOOGLE = [(15, 0), (100, 1.99), (200, 2.99), (2000, 9.99), (5000, 24.99)]
+DA_GB_MO = 0.00099               # S3 Glacier Deep Archive
+INDEX_GB, STD_GB_MO = 0.2, 0.023  # thumbnails + catalog in S3 Standard
+UPLOAD_ONCE = 0.50               # first-upload PUT requests
+PHONE_W, KWH = 2.5, 0.30         # phone on the charger 24/7
 POWER_YR = PHONE_W * 24 * 365 / 1000 * KWH
 
-# monthly simulation so plan jumps land where the library crosses a limit
-months = np.arange(0, YEARS * 12 + 1)
-gb = START_GB + GROWTH_GB_YR * months / 12
+
+def plan(tiers, gb):
+    return next(p for cap, p in tiers if gb <= cap) * 12 * YEARS
 
 
-def icloud_mo(g):
-    return next(p for cap, p in ICLOUD_TIERS if g <= cap) / 12
+def vault(gb):
+    return (gb * DA_GB_MO + INDEX_GB * STD_GB_MO) * 12 * YEARS + UPLOAD_ONCE + POWER_YR * YEARS
 
 
-both = np.concatenate([[0], np.cumsum([icloud_mo(g) + GOOGLE_ONE_YR / 12 for g in gb[1:]])])
-icloud_only = np.concatenate([[0], np.cumsum([icloud_mo(g) for g in gb[1:]])])
-vault = np.concatenate([[0], UPLOAD_ONCE + np.cumsum([g * DA_GB_MO + (INDEX_YR + POWER_YR) / 12 for g in gb[1:]])])
-yrs = months / 12
+x = np.linspace(1, 600, 1200)
+s_icloud = np.array([plan(ICLOUD, g) - vault(g) for g in x])
+s_google = np.array([plan(GOOGLE, g) - vault(g) for g in x])
+s_both = np.array([plan(ICLOUD, g) + plan(GOOGLE, g) - vault(g) for g in x])
 
 SURF, TXT, TXT2, GRID = "#191919", "#efefef", "#9c9c9c", "#2e2e2e"
 # validated categorical order (dark, surface #191919): blue, orange, green
 C = ["#338ced", "#e76624", "#00a888"]
 series = [
-    (both, "Keep both (iCloud+ and Google One)", "-"),
-    (icloud_only, "iCloud+ only", "-"),
-    (vault, "pocket-vault (phone + S3 Deep Archive)", (0, (6, 3))),
+    (s_both, "vs. paying for both (library in iCloud+ and Google One)"),
+    (s_icloud, "vs. iCloud+ only"),
+    (s_google, "vs. Google One only"),
 ]
 
 plt.rcParams.update({"font.family": "DejaVu Sans", "font.size": 12})
-fig, ax = plt.subplots(figsize=(11, 6.2), dpi=150)
+fig, ax = plt.subplots(figsize=(11, 6.4), dpi=150)
 fig.patch.set_facecolor(SURF)
 ax.set_facecolor(SURF)
 for s in ax.spines.values():
@@ -56,48 +56,53 @@ ax.grid(axis="y", color=GRID, lw=1)
 ax.set_axisbelow(True)
 ax.tick_params(colors=TXT2, length=0)
 
-for (y, _, ls), c in zip(series, C):
-    ax.plot(yrs, y, color=c, lw=2.5, ls=ls, solid_joinstyle="round")
-    ax.plot([YEARS], [y[-1]], "o", ms=9, color=c, mec=SURF, mew=2, zorder=5)
-    ax.text(YEARS + 0.15, y[-1], f"\\${y[-1]:,.0f}", color=TXT, fontsize=13, weight="bold", va="center")
+ax.axhline(0, color=TXT2, lw=1)
+ax.text(598, 25, "break-even", color=TXT2, fontsize=9.5, ha="right")
+for (y, _), c, lw, ls in zip(series, C, (2.5, 4, 2), ("-", "-", (0, (5, 3)))):
+    ax.plot(x, y, color=c, lw=lw, ls=ls, drawstyle="steps-post", solid_joinstyle="miter")
 
-# year markers 1, 5 for the two subscription lines and the vault line
-for yr in (1, 5):
-    i = yr * 12
-    for (y, _, _), c in zip(series, C):
-        ax.plot([yr], [y[i]], "o", ms=6, color=c, mec=SURF, mew=1.5, zorder=4)
-ax.text(5, both[60] + 22, f"\\${both[60]:,.0f}", color=TXT2, fontsize=10, ha="center")
-ax.text(5, icloud_only[60] + 22, f"\\${icloud_only[60]:,.0f}", color=TXT2, fontsize=10, ha="center")
-ax.text(5, vault[60] + 22, f"\\${vault[60]:,.0f}", color=TXT2, fontsize=10, ha="center")
+# today's library: dots on the lines, values in one callout (keeps labels off the lines)
+ax.axvline(YOU_GB, color=TXT2, lw=1, ls=":")
+vals = [np.interp(YOU_GB, x, y) for y, _ in series]
+for v, c in zip(vals, C):
+    ax.plot([YOU_GB], [v], "o", ms=8, color=c, mec=SURF, mew=2, zorder=5)
+CX, CY = 240, 1900
+ax.text(CX, CY, f"At your ~{YOU_GB} GB, over 10 years you save:", color=TXT, fontsize=11, va="top")
+for i, (v, c, name) in enumerate(zip(vals, C, ["vs. paying for both (today)", "vs. iCloud+ only", "vs. Google One only"])):
+    yy = CY - 170 - i * 150
+    ax.plot([CX + 6], [yy], "o", ms=8, color=c, mec=SURF, mew=2)
+    ax.text(CX + 16, yy, f"\\${v:,.0f}", color=TXT, fontsize=12, weight="bold", va="center")
+    ax.text(CX + 64, yy, name, color=TXT2, fontsize=10.5, va="center")
 
-save = both[-1] - vault[-1]
-ax.annotate("", xy=(YEARS - 0.35, vault[-1] + 8), xytext=(YEARS - 0.35, both[-1] - 8),
-            arrowprops=dict(arrowstyle="<->", color=TXT2, lw=1))
-ax.text(YEARS - 0.5, (icloud_only[-1] + vault[-1]) / 2 - 20, f"saves \\${save:,.0f}\nover 10 years", color=TXT, fontsize=11,
-        ha="right", va="center")
+# direct labels at the right edge (iCloud+ and Google One cost the same above 200 GB)
+ax.text(606, series[0][0][-1], "Both", color=TXT, fontsize=11, va="center")
+ax.text(606, series[1][0][-1], "iCloud+ or\nGoogle One\n(same price)", color=TXT, fontsize=10, va="center")
 
-ax.set_xlim(0, YEARS + 1.1)
-top = np.ceil(both[-1] / 100) * 100 + 50
-ax.set_ylim(0, top)
-ax.set_xticks(range(0, YEARS + 1))
-ax.set_xticklabels(["now"] + [f"yr {i}" for i in range(1, YEARS + 1)], color=TXT2)
-ax.set_yticks(range(0, int(top) + 1, 100))
-ax.set_yticklabels([f"\\${v}" for v in range(0, int(top) + 1, 100)], color=TXT2)
-ax.set_ylabel("total spent (USD, cumulative)", color=TXT2)
+ax.set_xlim(0, 600)
+ax.set_ylim(-200, 2400)
+ax.set_xticks(range(0, 601, 100))
+ax.set_xticklabels([f"{v} GB" for v in range(0, 601, 100)], color=TXT2)
+ax.set_yticks(range(0, 2401, 400))
+ax.set_yticklabels([f"\\${v:,}" for v in range(0, 2401, 400)], color=TXT2)
+ax.set_xlabel("size of your photo library", color=TXT2)
+ax.set_ylabel("money saved over 10 years (USD)", color=TXT2)
 
-fig.text(0.06, 0.95, "What 10 years of photo storage costs", color=TXT, fontsize=16, weight="bold")
-fig.text(0.06, 0.905, f"Library starts at {START_GB} GB and grows {GROWTH_GB_YR} GB a year. iCloud jumps from the 50 GB to the "
-         f"200 GB plan as soon as it no longer fits.", color=TXT2, fontsize=11)
-h = [Line2D([], [], color=c, lw=2.5, ls=ls) for (_, _, ls), c in zip(series, C)]
-ax.legend(h, [lab for _, lab, _ in series], loc="lower left", bbox_to_anchor=(-0.01, 1.0), frameon=False,
+fig.text(0.06, 0.95, "How much pocket-vault saves over 10 years, by library size", color=TXT, fontsize=16,
+         weight="bold")
+fig.text(0.06, 0.905, "Saved = 10 years of the cloud plan your library needs, minus 10 years of phone + S3 Deep "
+         "Archive. Steps are plan limits.", color=TXT2, fontsize=11)
+h = [Line2D([], [], color=c, lw=lw, ls=ls) for c, lw, ls in zip(C, (2.5, 4, 2), ("-", "-", (0, (5, 3))))]
+ax.legend(h, [lab for _, lab in series], loc="lower left", bbox_to_anchor=(-0.01, 1.0), frameon=False,
           labelcolor=TXT, fontsize=10.5, ncol=3)
 fig.text(0.06, 0.02,
-         f"US list prices, Dec 2026, held flat (no price rises modelled). pocket-vault line includes S3 storage (\\${DA_GB_MO}/GB-mo), "
-         f"a 0.2 GB index in S3 Standard,\n"
-         f"\\${UPLOAD_ONCE:.2f} one-time upload and phone power ({PHONE_W} W at \\${KWH}/kWh = \\${POWER_YR:.2f}/yr); it assumes recent photos fit iCloud's free 5 GB.\n"
-         "Excludes the phone itself (already owned) and restore fees (Bulk restore of 100 GB ≈ \\$9.25).",
+         "US list prices, Dec 2026, monthly billing, held flat for 10 years. pocket-vault side: S3 Deep Archive \\$0.00099/GB-mo, "
+         "0.2 GB index in S3 Standard,\n"
+         f"\\${UPLOAD_ONCE:.2f} one-time upload, phone power {PHONE_W} W at \\${KWH}/kWh (\\${POWER_YR * YEARS:.0f} over 10 years). "
+         "Assumes recent photos fit the free tiers (iCloud 5 GB, Google 15 GB).\n"
+         "Excludes the phone itself (already owned) and restore fees (a Bulk restore of 100 GB is about \\$9).",
          color=TXT2, fontsize=8.5)
-plt.subplots_adjust(left=0.08, right=0.9, top=0.8, bottom=0.16)
+plt.subplots_adjust(left=0.09, right=0.88, top=0.8, bottom=0.18)
 out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "img", "cost-10yr.png")
 fig.savefig(out, facecolor=SURF)
-print(out, f"both={both[-1]:.0f} icloud={icloud_only[-1]:.0f} vault={vault[-1]:.0f}")
+for (y, lab) in series:
+    print(f"{lab}: at {YOU_GB} GB saves ${np.interp(YOU_GB, x, y):,.0f}; at 600 GB ${y[-1]:,.0f}")
