@@ -2,7 +2,7 @@
 
 No phone, no media tools needed:  python3 -m unittest discover tests
 """
-import importlib.machinery, importlib.util, json, os, pathlib, sqlite3, sys, tempfile, unittest
+import importlib.machinery, importlib.util, json, os, pathlib, sqlite3, subprocess, sys, tempfile, unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 TOOL = ROOT / "termux" / "bin" / "vault-index"
@@ -26,6 +26,16 @@ if "broken" in a[0]:
     sys.stderr.write("VipsForeignLoad: not a known file format\n"); sys.exit(1)
 open(out, "wb").write(b"\xff\xd8thumb")
 '''
+# Fake vips: `vips copy SRC[thumbnail] OUT[opts]` writes a minimal JPEG whose SOF0 says 240x320
+# (what an iPhone HEIC preview is), or fails for files named *nopreview*.
+FAKE_VIPSCLI = r'''#!/usr/bin/env python3
+import sys
+a = sys.argv[1:]
+if a[0] != "copy" or "nopreview" in a[1]:
+    sys.stderr.write("heifload: no thumbnail\n"); sys.exit(1)
+sof = b"\xff\xc0\x00\x11\x08" + (320).to_bytes(2, "big") + (240).to_bytes(2, "big") + b"\x03" + b"\x00" * 9
+open(a[2].split("[")[0], "wb").write(b"\xff\xd8\xff\xe0\x00\x04\x00\x00" + sof + b"\xff\xd9")
+'''
 FAKE_FFMPEG = r'''#!/usr/bin/env python3
 import sys
 open(sys.argv[-1], "wb").write(b"\xff\xd8poster")
@@ -47,7 +57,7 @@ class VaultIndex(unittest.TestCase):
         t = pathlib.Path(self.tmp.name)
         self.backup, self.idx, self.bin = t / "Backup", t / "index", t / "bin"
         self.bin.mkdir()
-        for name, body in (("exiftool", FAKE_EXIFTOOL), ("vipsthumbnail", FAKE_VIPS), ("ffmpeg", FAKE_FFMPEG)):
+        for name, body in (("exiftool", FAKE_EXIFTOOL), ("vipsthumbnail", FAKE_VIPS), ("ffmpeg", FAKE_FFMPEG), ("vips", FAKE_VIPSCLI)):
             p = self.bin / name
             p.write_text(body)
             p.chmod(0o755)
@@ -60,6 +70,7 @@ class VaultIndex(unittest.TestCase):
         (ic / "IMG_0001_HEVC.MOV").write_bytes(b"live-video")
         (ic / "IMG_0002.HEIC").write_bytes(b"heic-bytes")              # same bytes as IMG_0001 -> dup
         (ic / "broken.JPG").write_bytes(b"not really a jpeg")
+        (ic / "IMG_nopreview.HEIC").write_bytes(b"heic without preview")   # falls back to a full decode
         (gp / "DSC_0100.NEF").write_bytes(b"nikon-raw")
         (gp / "IMG_5.jpg").write_bytes(b"google-jpeg")
         (self.backup / "iCloud-Drive" / "docs" / "notes.txt").write_text("hello")
@@ -125,6 +136,8 @@ class VaultIndex(unittest.TestCase):
 
         self.assertEqual(r["iCloud-Photos/2023/11/IMG_0002.HEIC"]["dup_of"], "iCloud-Photos/2023/11/IMG_0001.HEIC")
 
+        self.assertTrue(r["iCloud-Photos/2023/11/IMG_nopreview.HEIC"]["thumb"])   # full-decode fallback worked
+
         # RAW: thumbnail from the embedded preview
         self.assertEqual(r["Google-Photos/2018/09/DSC_0100.NEF"]["kind"], "raw")
         self.assertTrue(r["Google-Photos/2018/09/DSC_0100.NEF"]["thumb"])
@@ -184,6 +197,13 @@ class VaultIndex(unittest.TestCase):
             self.assertTrue(all(x.endswith(".jpg") for x in zf.namelist()) and zf.namelist())
         self.assertEqual(calls[0][:4], ["rclone", "--config", self.vi.RCLONE_CONF, "copy"])
         self.assertIn("vault-index:", calls[0])
+
+    def test_jpeg_size_reads_sof(self):
+        p = self.idx.parent / "x.jpg"
+        subprocess.run([str(self.bin / "vips"), "copy", "a.heic[thumbnail]", str(p) + "[Q=92]"], check=True)
+        self.assertEqual(self.vi.jpeg_size(str(p)), (240, 320))
+        p.write_bytes(b"nope")
+        self.assertIsNone(self.vi.jpeg_size(str(p)))
 
     def test_exif_time_parsing(self):
         p = self.vi.parse_exif_time

@@ -11,3 +11,5 @@ BACKUP_DASH_PORT=8099
 #TIER2_BWLIMIT="08:00,2M 23:00,6M"
 # Where vault-index keeps catalog.sqlite and thumbnails (default ~/.local/share/pocket-vault/index)
 #VAULT_INDEX_DIR="$HOME/.local/share/pocket-vault/index"
+# Parallel workers for vault-index (hashing, metadata, thumbnails). Default: CPU cores minus 2, at most 5.
+#VAULT_INDEX_JOBS=5

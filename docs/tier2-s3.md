@@ -54,13 +54,20 @@ Columns in `files`:
 
 How it runs:
 
-- Thumbnails come from `vipsthumbnail` for JPEG/HEIC/PNG (auto-rotated), the camera's embedded JPEG for RAW
-  (`exiftool -b -JpgFromRaw`), and `ffmpeg` for a video poster frame at 1 s. A failure is recorded in `thumb_err`
-  and doesn't stop the run.
+- Thumbnails:
+  - **HEIC:** the small preview the camera embeds (`vips copy file.heic[thumbnail]`, already rotated by libheif),
+    then shrunk to 320 px. About 5× faster than decoding the full 12 MP image, which remains the fallback.
+  - **JPEG / PNG:** `vipsthumbnail`, which shrinks on load and auto-rotates.
+  - **RAW:** the camera's embedded JPEG (`exiftool -b -JpgFromRaw`).
+  - **Video:** an `ffmpeg` poster frame, decoding only the keyframe at or after 1 s.
+
+  A failure is recorded in `thumb_err` and doesn't stop the run.
+- Work runs in parallel: `VAULT_INDEX_JOBS` workers (default: CPU cores minus 2, at most 5) for hashing, exiftool
+  batches and thumbnails. Measured on an 8-core phone while an upload was running: HEIC 1 → 11 files/s, video 1 → 7 files/s, and about 9 files/s
+  overall. That is roughly 30 minutes for a first build of 17k files.
 - Runs are incremental: a file is re-read only if its size or mtime changed. A file that leaves the phone keeps its row with
   `on_phone = 0`, because the archive still has it.
-- `tier2-sync` runs `vault-index run` (update, then s3, then mirror) after every successful upload. The first full
-  build of about 17k files takes around 2 hours on the phone.
+- `tier2-sync` runs `vault-index run` (update, then s3, then mirror) after every successful upload. 
 - The dashboard's **Browse all photos** page (`/gallery`) reads the catalog read-only. It shows a grid by month,
   search, and a detail sheet with the full metadata. A dot shows whether each file is confirmed in the archive.
 - `vault-index` itself is stdlib Python. It calls `exiftool`, `vipsthumbnail` and `ffmpeg`
