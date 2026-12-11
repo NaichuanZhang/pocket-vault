@@ -768,6 +768,36 @@ def index_stats():
         c.close()
 
 
+INDEX_LOG = os.path.join(DASH, "index", "update.log")
+_IX_RE = re.compile(r"^(\d\d:\d\d:\d\d) (\d+)/(\d+) indexed, (\d+) thumbs, ([\d.]+) files/s, eta (\d+) min")
+_UP_RE = re.compile(r"^(\S+ \S+) INFO\s+:\s+([\d.]+ \w?i?B) / ([\d.]+ \w?i?B), (\d+)%, ([\d.]+ \w?i?B/s), ETA (\S+) \(xfr#(\d+)/(\d+)\)")
+
+
+def index_progress():
+    """Progress of the current/last vault-index update, from its log."""
+    lines = tail_lines(INDEX_LOG, 400)
+    for l in reversed(lines):
+        m = _IX_RE.match(l)
+        if m:
+            done, total = int(m.group(2)), int(m.group(3))
+            return {"at": m.group(1), "done": done, "total": total, "thumbs": int(m.group(4)),
+                    "rate": float(m.group(5)), "eta_min": int(m.group(6)), "pct": round(100 * done / total, 1) if total else 100.0}
+    return None
+
+
+def upload_progress():
+    """Latest rclone stats line of the current upload run (bytes, %, speed, ETA, files)."""
+    lines = tail_lines(os.path.join(TIER2, "upload.log"), 3000)
+    for l in reversed(lines):
+        if " tier2 start " in l:
+            return None
+        m = _UP_RE.match(l)
+        if m:
+            return {"at": m.group(1), "sent": m.group(2), "total": m.group(3), "pct": int(m.group(4)), "speed": m.group(5),
+                    "eta": m.group(6), "files_done": int(m.group(7)), "files_total": int(m.group(8))}
+    return None
+
+
 def archive_status():
     try:
         st = json.loads(read(os.path.join(TIER2, "state.json"), "{}") or "{}")
@@ -787,6 +817,7 @@ def archive_status():
     ix_running = bool([x for x in run(["pgrep", "-f", "bin/vault-index"]).split() if x != str(os.getpid())])
     return {"configured": os.path.exists(os.path.join(HOME, ".config/pocket-vault/tier2.conf")),
             "state": st, "running": running, "copied_this_run": copied, "index": index_stats(), "index_running": ix_running,
+            "index_progress": index_progress() if ix_running else None, "upload_progress": upload_progress() if running else None,
             "recovery_sheet_present": os.path.exists(os.path.join(HOME, ".config/pocket-vault/tier2-recovery.txt"))}
 
 

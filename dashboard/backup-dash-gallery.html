@@ -46,6 +46,7 @@ a.geo{color:var(--acc)}
   <div class="ctl"><select id="month" onchange="loadMonth(this.value)"></select><input id="q" type="search" placeholder="Search: camera, place name, title…" oninput="search(this.value)"></div>
   <div class="sub legend" id="info"><span><i style="background:var(--ok)"></i>in S3 archive</span><span><i style="background:var(--warn)"></i>not uploaded yet</span><span>▶ video · ◎ live photo</span></div>
 </header>
+<div id="ixbar" style="display:none;padding:8px 12px;border-bottom:1px solid var(--line);font-size:13px"></div>
 <main id="main"><div class="sub">Loading…</div></main>
 <div class="sheet" id="sheet" onclick="if(event.target===this)closeSheet()"><div class="panel" id="panel"></div></div>
 <script>
@@ -96,6 +97,16 @@ async function openItem(i){
     <details style="margin-top:10px"><summary class="sub">All metadata (${Object.keys(it.exif||{}).length} fields)</summary>
     <pre>${esc(Object.entries(it.exif||{}).map(([k,v])=>k+": "+(typeof v=="object"?JSON.stringify(v):v)).join("\n"))}</pre></details>`;
   $("sheet").classList.add("on")}
+async function progress(){
+  try{const a=(await api("api/status")).archive||{},p=a.index_progress,el=$("ixbar");
+    if(!p){el.style.display="none";return false}
+    const pct=Math.floor(p.pct),left=p.eta_min>=90?Math.floor(p.eta_min/60)+" h "+p.eta_min%60+" min":p.eta_min+" min";
+    el.style.display="block";
+    el.innerHTML=`<div style="display:flex;justify-content:space-between"><span>Still building the index: ${p.done.toLocaleString()} of ${p.total.toLocaleString()} files</span><b>${pct}%</b></div>
+      <div style="height:8px;background:#262b35;border-radius:4px;overflow:hidden;margin:5px 0 3px"><i style="display:block;height:100%;width:${pct}%;background:var(--acc)"></i></div>
+      <div class="sub">About ${left} left. Photos appear here as they're indexed (Google Photos first, then iCloud Drive, then iCloud Photos).</div>`;
+    return true}catch(e){return false}}
+setInterval(progress,30000);progress();
 function closeSheet(){$("sheet").classList.remove("on")}
 document.addEventListener("keydown",e=>{if(e.key=="Escape")closeSheet()});
 (async()=>{
