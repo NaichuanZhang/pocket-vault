@@ -540,7 +540,9 @@ def cmd_s3():
     """Fill s3_* from a listing of vault: (decrypted names) with --encrypted keys. List requests only."""
     c = db()
     r = subprocess.run(["rclone", "--config", RCLONE_CONF, "lsjson", "-R", "--files-only", "--fast-list", "--encrypted",
-                        "--no-mimetype", "vault:"], capture_output=True, text=True, timeout=3600)
+                        # server modtime = upload time, and it comes with the listing; without it rclone sends a
+                        # HEAD per object to read the original mtime (tens of minutes for 10k+ objects)
+                        "--use-server-modtime", "--no-mimetype", "vault:"], capture_output=True, text=True, timeout=3600)
     if r.returncode != 0:
         sys.exit("rclone lsjson failed: " + r.stderr.strip()[-400:])
     items = json.loads(r.stdout or "[]")
