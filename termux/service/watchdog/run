@@ -35,6 +35,18 @@ while true; do
     nohup "$HOME/bin/icloud-nightly" >/dev/null 2>&1 &
     nt=started
   fi
-  echo "$(date '+%F %T') mem=$(awk '/MemAvailable/{print int($2/1024)"M"}' /proc/meminfo) adb=$adb_state tailscale=$ts icloud=$ic drive=$dr nightly=$nt"
+  # Tier 2 (S3): after tonight's iCloud refresh, upload once a day; retry every 2 h until it succeeds.
+  # Only if tier 2 is configured. tier2-sync itself refuses to run off Wi-Fi.
+  t2=-
+  if [ -f "$HOME/.config/pocket-vault/tier2.conf" ] && [ "$(cat "$HOME/.icloudpd/nightly-last-ok" 2>/dev/null)" = "$(date +%F)" ]; then
+    T2="$HOME/.backup-dash/tier2"; mkdir -p "$T2"
+    last_try=$(cat "$T2/last-try" 2>/dev/null || echo 0)
+    if grep -q "\"last_ok\": \"$(date +%F)" "$T2/state.json" 2>/dev/null; then t2=done
+    elif "$HOME/bin/tier2-sync" status | grep -q RUNNING; then t2=running
+    elif [ $(( $(date +%s) - last_try )) -ge 7200 ]; then
+      date +%s > "$T2/last-try"; "$HOME/bin/tier2-sync" start >/dev/null 2>&1; t2=started
+    fi
+  fi
+  echo "$(date '+%F %T') mem=$(awk '/MemAvailable/{print int($2/1024)"M"}' /proc/meminfo) adb=$adb_state tailscale=$ts icloud=$ic drive=$dr nightly=$nt tier2=$t2"
   sleep 120
 done

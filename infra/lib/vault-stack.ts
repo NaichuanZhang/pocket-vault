@@ -48,17 +48,39 @@ export const PHONE_DENIED_ACTIONS = [
   "s3:PutEncryptionConfiguration",
 ];
 
+/** The nightly backup identity additionally may not start (paid) restores. */
+export const BACKUP_ALSO_DENIED = ["s3:RestoreObject"];
+/** The restore identity additionally may not write anything. */
+export const RESTORE_ALSO_DENIED = [
+  "s3:PutObject",
+  "s3:PutObjectTagging",
+  "s3:PutObjectVersionTagging",
+  "s3:AbortMultipartUpload",
+  "s3:ReplicateObject",
+];
+
+/** Explicit deny on the user's own policy *and* in the bucket policy, so a later broad grant can't undo it. */
+function denyBoth(stack: VaultStack, user: iam.User, sid: string, actions: string[], resources: string[]): void {
+  user.addToPolicy(new iam.PolicyStatement({ sid: "Never", effect: iam.Effect.DENY, actions, resources }));
+  stack.bucket.addToResourcePolicy(
+    new iam.PolicyStatement({ sid: `${sid}Never`, effect: iam.Effect.DENY, principals: [user], actions, resources }),
+  );
+}
+
 /**
- * Tier-2 archive: one private, versioned bucket and an append-only IAM user for the phone.
+ * Tier-2 archive: one private, versioned bucket and two IAM users.
  *
- * The phone can upload, list, read and request restores. It cannot delete, overwrite history, or change
- * any bucket setting; all of that needs the admin identity that deploys this stack, which never lives on
- * the phone. The access key is deliberately NOT created here: a key made by CloudFormation would sit in
+ * - `<bucket>-phone` (nightly backup) can upload and list. It can't restore, delete or change settings.
+ * - `<bucket>-restore` can list, read and request restores. It can't upload, delete or change settings.
+ *
+ * Deleting, expiring history early or changing any bucket setting needs the admin identity that deploys this
+ * stack, which never lives on the phone. Access keys are deliberately NOT created here: a key made by CloudFormation would sit in
  * the stack's outputs or state. Create it in the IAM console after deploying (see infra/README.md).
  */
 export class VaultStack extends cdk.Stack {
   readonly bucket: s3.Bucket;
   readonly phoneUser: iam.User;
+  readonly restoreUser: iam.User;
 
   constructor(scope: Construct, id: string, props: VaultStackProps) {
     super(scope, id, props);
@@ -100,49 +122,48 @@ export class VaultStack extends cdk.Stack {
       ],
     });
 
-    this.phoneUser = new iam.User(this, "PhoneUser", { userName: `${s.bucketName}-phone` });
-
     const objects = this.bucket.arnForObjects("*");
+    const vaultObjects = [this.bucket.arnForObjects(`${DATA_PREFIX}*`), this.bucket.arnForObjects(`${INDEX_PREFIX}*`)];
+
+    // Backup identity (lives in the phone's tier-2 rclone config, used every night).
+    // Upload only: no restores (they cost money), no version history, no deletes.
+    this.phoneUser = new iam.User(this, "PhoneUser", { userName: `${s.bucketName}-phone` });
     this.phoneUser.addToPolicy(
       new iam.PolicyStatement({
         sid: "ListArchive",
-        actions: ["s3:ListBucket", "s3:ListBucketVersions", "s3:ListBucketMultipartUploads", "s3:GetBucketLocation"],
+        actions: ["s3:ListBucket", "s3:ListBucketMultipartUploads", "s3:GetBucketLocation"],
         resources: [this.bucket.bucketArn],
       }),
     );
     this.phoneUser.addToPolicy(
       new iam.PolicyStatement({
-        sid: "AppendAndRestore",
-        actions: [
-          "s3:PutObject",
-          "s3:GetObject",
-          "s3:GetObjectVersion",
-          "s3:GetObjectAttributes",
-          "s3:RestoreObject",
-          "s3:AbortMultipartUpload",
-          "s3:ListMultipartUploadParts",
-        ],
-        resources: [this.bucket.arnForObjects(`${DATA_PREFIX}*`), this.bucket.arnForObjects(`${INDEX_PREFIX}*`)],
+        sid: "Append",
+        // GetObject is what authorises HEAD (rclone checks size/mtime); a GET on a Deep Archive object
+        // fails without a restore, so this can't trigger retrieval charges.
+        actions: ["s3:PutObject", "s3:GetObject", "s3:AbortMultipartUpload", "s3:ListMultipartUploadParts"],
+        resources: vaultObjects,
       }),
     );
-    this.phoneUser.addToPolicy(
+    denyBoth(this, this.phoneUser, "Phone", [...PHONE_DENIED_ACTIONS, ...BACKUP_ALSO_DENIED], [this.bucket.bucketArn, objects]);
+
+    // Restore identity: kept in a separate config, used only by an explicit restore.
+    // Read and request restores only: no uploads, no deletes.
+    this.restoreUser = new iam.User(this, "RestoreUser", { userName: `${s.bucketName}-restore` });
+    this.restoreUser.addToPolicy(
       new iam.PolicyStatement({
-        sid: "NeverDeleteOrReconfigure",
-        effect: iam.Effect.DENY,
-        actions: PHONE_DENIED_ACTIONS,
-        resources: [this.bucket.bucketArn, objects],
+        sid: "ListArchive",
+        actions: ["s3:ListBucket", "s3:ListBucketVersions", "s3:GetBucketLocation"],
+        resources: [this.bucket.bucketArn],
       }),
     );
-    // Same deny on the bucket side, so it holds even if someone attaches a broader policy to the user.
-    this.bucket.addToResourcePolicy(
+    this.restoreUser.addToPolicy(
       new iam.PolicyStatement({
-        sid: "PhoneNeverDeletes",
-        effect: iam.Effect.DENY,
-        principals: [this.phoneUser],
-        actions: PHONE_DENIED_ACTIONS,
-        resources: [this.bucket.bucketArn, objects],
+        sid: "ReadAndRestore",
+        actions: ["s3:GetObject", "s3:GetObjectVersion", "s3:GetObjectAttributes", "s3:RestoreObject"],
+        resources: vaultObjects,
       }),
     );
+    denyBoth(this, this.restoreUser, "Restore", [...PHONE_DENIED_ACTIONS, ...RESTORE_ALSO_DENIED], [this.bucket.bucketArn, objects]);
 
     if (s.alertEmail) {
       const subscribers = [{ subscriptionType: "EMAIL", address: s.alertEmail }];
@@ -169,13 +190,14 @@ export class VaultStack extends cdk.Stack {
     const region = cdk.Stack.of(this).region;
     new cdk.CfnOutput(this, "BucketName", { value: this.bucket.bucketName });
     new cdk.CfnOutput(this, "PhoneUserName", { value: this.phoneUser.userName });
+    new cdk.CfnOutput(this, "RestoreUserName", { value: this.restoreUser.userName });
     new cdk.CfnOutput(this, "CreateAccessKey", {
-      description: "Create the phone's access key here (IAM console), then put it in rclone.conf on the phone",
+      description: "Create the backup user's access key here (IAM console); the restore user's is the same page for <bucket>-restore",
       value: `https://console.aws.amazon.com/iam/home#/users/details/${this.phoneUser.userName}?section=security_credentials`,
     });
     new cdk.CfnOutput(this, "RcloneRemotes", {
       description: "Remote names and paths the phone's rclone.conf should use",
-      value: `s3arch: region=${region} storage_class=DEEP_ARCHIVE no_check_bucket=true | vault -> s3arch:${s.bucketName}/data | vault-index -> s3std:${s.bucketName}/index`,
+      value: `region=${region} no_check_bucket=true | data: ${s.bucketName}/data (DEEP_ARCHIVE) | index: ${s.bucketName}/index (STANDARD)`,
     });
   }
 }
@@ -187,7 +209,7 @@ export function validateSettings(s: VaultSettings): void {
   if (!BUCKET_RE.test(s.bucketName) || /^\d+\.\d+\.\d+\.\d+$/.test(s.bucketName)) {
     errs.push(`bucketName "${s.bucketName}" is not a valid S3 bucket name`);
   }
-  if (s.bucketName.length > 54) errs.push("bucketName must be at most 54 characters (the IAM user name adds -phone)");
+  if (s.bucketName.length > 56) errs.push("bucketName must be at most 56 characters (IAM user names add -restore)");
   if (!(s.dataNoncurrentDays >= 180)) errs.push("dataNoncurrentDays must be >= 180 (Deep Archive minimum storage)");
   if (!(s.indexNoncurrentDays >= 1)) errs.push("indexNoncurrentDays must be >= 1");
   if (!(s.objectLockDays >= 0)) errs.push("objectLockDays must be >= 0");

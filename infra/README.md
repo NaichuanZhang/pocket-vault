@@ -6,7 +6,9 @@ This directory creates everything tier 2 ([../docs/tier2-s3.md](../docs/tier2-s3
 |---|---|
 | S3 bucket | Private, versioned, TLS only, SSE-S3, **retained** if the stack is ever deleted. `data/` goes to Deep Archive; `index/` stays in Standard |
 | Lifecycle | Safety net that moves anything under `data/` into Deep Archive. Overwritten versions expire after 365 days (`data/`) or 90 days (`index/`). Unfinished uploads are aborted after 7 days |
-| IAM user `<bucket>-phone` | **Append-only.** It can upload, list, read and request restores. It can't delete, change versioning, lifecycle, the bucket policy or Object Lock. These are denied both on the user and in the bucket policy |
+| IAM user `<bucket>-phone` | **Backup, used nightly.** It can upload and list. It can't restore (restores cost money), read old versions, delete, or change any bucket setting |
+| IAM user `<bucket>-restore` | **Restore, used by hand.** It can list, read and request restores. It can't upload, delete or change settings |
+| Denies | Every delete and settings action is explicitly denied for both users, on the user *and* in the bucket policy |
 | Budget (optional) | Emails you when the month's actual cost passes 80% of the budget, or the forecast passes 100% |
 | Object Lock (optional, off by default) | Governance-mode retention. It can only be turned on when the bucket is created |
 
@@ -47,12 +49,22 @@ Defaults are in `bin/app.ts`. A `-c` flag beats `cdk.local.json`, which beats th
 | `indexNoncurrentDays` | `90` | |
 | `objectLockDays` | `0` | Must be chosen **before** the first deploy |
 
-## After deploying: the phone's key
+## After deploying: the keys
 
-1. Open the `CreateAccessKey` link from the output, then **Create access key → Application running outside AWS**.
-2. Put the two values into the phone's `rclone.conf` only (see [tier2-s3.md](../docs/tier2-s3.md#rclone-remotes-sketch)).
-   Set `no_check_bucket = true`, because the phone isn't allowed to create buckets.
-3. Rotate the key by creating a second one, switching the phone to it, then deactivating the old one.
+Create one access key per user. With the admin CLI that's `aws iam create-access-key --user-name <bucket>-phone`,
+or use the `CreateAccessKey` console link. Then pipe the key straight into the phone's config files, never into chat
+or a file you keep:
+
+- `<bucket>-phone` goes into `~/.config/pocket-vault/tier2.conf`.
+- `<bucket>-restore` goes into `~/.config/pocket-vault/restore.conf`.
+
+Both files are mode 600. See [tier2-s3.md](../docs/tier2-s3.md#rclone-remotes) for the remotes, and set
+`no_check_bucket = true`, because neither user may create buckets. To rotate a key, create a second one,
+switch the phone to it, then deactivate the old one.
+
+If your AWS Organization blocks Glacier/Deep Archive uploads (an SCP returns `explicit deny in a service control
+policy` on `PutObject`), set `storage_class = STANDARD` on the phone. The `data-to-deep-archive` lifecycle rule then
+moves objects into Deep Archive after upload.
 
 ## Develop
 

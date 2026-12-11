@@ -4,6 +4,8 @@ import * as cdk from "aws-cdk-lib";
 import { Template, Match } from "aws-cdk-lib/assertions";
 import { VaultStack, VaultSettings, PHONE_DENIED_ACTIONS } from "../lib/vault-stack";
 
+const NEVER = /Delete|PutBucket|PutLifecycle|Bypass|Retention|LegalHold|Acl|PutEncryption/;
+
 const base: VaultSettings = {
   bucketName: "example-pocket-vault",
   monthlyBudgetUsd: 2,
@@ -25,11 +27,18 @@ function synth(over: Partial<VaultSettings> = {}): Template {
 type Stmt = { Effect: string; Action: string | string[]; Sid?: string };
 const actions = (s: Stmt) => (Array.isArray(s.Action) ? s.Action : [s.Action]);
 
-function phoneStatements(t: Template): Stmt[] {
-  const pols = Object.values(t.findResources("AWS::IAM::Policy"));
-  assert.equal(pols.length, 1, "exactly one phone policy");
+function userStatements(t: Template, userName: string): Stmt[] {
+  const users = t.findResources("AWS::IAM::User", { Properties: { UserName: userName } });
+  const ids = Object.keys(users);
+  assert.equal(ids.length, 1, `user ${userName} exists`);
+  const pols = Object.values(t.findResources("AWS::IAM::Policy")).filter((p) =>
+    JSON.stringify(p.Properties.Users) === JSON.stringify([{ Ref: ids[0] }]),
+  );
+  assert.equal(pols.length, 1, `exactly one policy for ${userName}`);
   return pols[0].Properties.PolicyDocument.Statement;
 }
+const allowedOf = (st: Stmt[]) => st.filter((s) => s.Effect === "Allow").flatMap(actions);
+const deniedOf = (st: Stmt[]) => st.filter((s) => s.Effect === "Deny").flatMap(actions);
 
 test("bucket is private, versioned, TLS-only and retained", () => {
   const t = synth();
@@ -78,30 +87,50 @@ test("lifecycle: data -> Deep Archive, old versions expire, stale multipart abor
   });
 });
 
-test("phone user can append and restore but never delete or reconfigure", () => {
-  const stmts = phoneStatements(synth());
-  const allowed = stmts.filter((s) => s.Effect === "Allow").flatMap(actions);
-  for (const a of ["s3:PutObject", "s3:GetObject", "s3:ListBucket", "s3:RestoreObject"]) {
-    assert.ok(allowed.includes(a), `phone should be allowed ${a}`);
+test("backup user can upload but never restore, delete or reconfigure", () => {
+  const st = userStatements(synth(), "example-pocket-vault-phone");
+  const allowed = allowedOf(st);
+  for (const a of ["s3:PutObject", "s3:GetObject", "s3:ListBucket", "s3:AbortMultipartUpload"]) {
+    assert.ok(allowed.includes(a), `backup should be allowed ${a}`);
   }
   for (const a of allowed) {
     assert.ok(!a.includes("*"), `no wildcard actions (${a})`);
-    assert.ok(!/Delete|PutBucket|PutLifecycle|Bypass|Retention|LegalHold|Acl/.test(a), `phone must not be allowed ${a}`);
+    assert.ok(!NEVER.test(a), `backup must not be allowed ${a}`);
+    assert.ok(!/Restore|Version/.test(a), `backup must not be allowed ${a}`);
   }
-  const denied = stmts.filter((s) => s.Effect === "Deny").flatMap(actions);
-  for (const a of ["s3:DeleteObject", "s3:DeleteObjectVersion", "s3:PutLifecycleConfiguration", "s3:BypassGovernanceRetention"]) {
-    assert.ok(denied.includes(a), `phone policy should explicitly deny ${a}`);
+  const denied = deniedOf(st);
+  for (const a of ["s3:DeleteObject", "s3:DeleteObjectVersion", "s3:PutLifecycleConfiguration", "s3:RestoreObject"]) {
+    assert.ok(denied.includes(a), `backup policy should explicitly deny ${a}`);
   }
 });
 
-test("bucket policy denies the phone principal the same actions", () => {
-  synth().hasResourceProperties("AWS::S3::BucketPolicy", {
-    PolicyDocument: {
-      Statement: Match.arrayWith([
-        Match.objectLike({ Sid: "PhoneNeverDeletes", Effect: "Deny", Action: PHONE_DENIED_ACTIONS }),
-      ]),
-    },
-  });
+test("restore user can read and restore but never write, delete or reconfigure", () => {
+  const st = userStatements(synth(), "example-pocket-vault-restore");
+  const allowed = allowedOf(st);
+  for (const a of ["s3:RestoreObject", "s3:GetObject", "s3:GetObjectVersion", "s3:ListBucket"]) {
+    assert.ok(allowed.includes(a), `restore should be allowed ${a}`);
+  }
+  for (const a of allowed) {
+    assert.ok(!a.includes("*"), `no wildcard actions (${a})`);
+    assert.ok(!NEVER.test(a) && !/^s3:Put|Abort|Replicate/.test(a), `restore must not be allowed ${a}`);
+  }
+  const denied = deniedOf(st);
+  for (const a of ["s3:PutObject", "s3:DeleteObject", "s3:DeleteObjectVersion", "s3:PutLifecycleConfiguration"]) {
+    assert.ok(denied.includes(a), `restore policy should explicitly deny ${a}`);
+  }
+});
+
+test("bucket policy repeats each user's deny", () => {
+  const t = synth();
+  const stmts: (Stmt & { Principal?: unknown })[] = Object.values(t.findResources("AWS::S3::BucketPolicy"))[0].Properties
+    .PolicyDocument.Statement;
+  for (const sid of ["PhoneNever", "RestoreNever"]) {
+    const st = stmts.find((s) => s.Sid === sid);
+    assert.ok(st && st.Effect === "Deny", `${sid} present`);
+    for (const a of PHONE_DENIED_ACTIONS) assert.ok(actions(st!).includes(a), `${sid} denies ${a}`);
+  }
+  assert.ok(actions(stmts.find((s) => s.Sid === "PhoneNever")!).includes("s3:RestoreObject"));
+  assert.ok(actions(stmts.find((s) => s.Sid === "RestoreNever")!).includes("s3:PutObject"));
 });
 
 test("no access keys or secrets are created by the stack", () => {

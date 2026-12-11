@@ -69,9 +69,11 @@ These are product guarantees. A change that weakens any of them needs an explici
   icloudpd `--delete-after-download` / `--keep-icloud-recent-days` in any default path.
 - `gphotos-import` only **adds** files under `Google-Photos/`, never deletes or moves the source zips, and never
   touches `iCloud-Photos/`.
-- Tier 2 uploads with `rclone copy`, and the phone's IAM identity has **no** `DeleteObject`. In `infra/`, the
-  phone user is never granted a delete, lifecycle, versioning, policy, ACL or Object Lock action, and those
-  actions stay explicitly denied in both the user policy and the bucket policy. The bucket keeps
+- Tier 2 uploads with `rclone copy`, and the phone's IAM identity has **no** `DeleteObject`. In `infra/`, neither
+  IAM user (`-phone` for backup, `-restore` for restores) is ever granted a delete, lifecycle, versioning,
+  policy, ACL or Object Lock action, and those actions stay explicitly denied in both the user policy and
+  the bucket policy. The backup user may never `RestoreObject`, because restores cost money and are a deliberate
+  act, and the restore user may never write. `tier2-sync` uses only `tier2.conf`, never `restore.conf`. The bucket keeps
   `RemovalPolicy.RETAIN`, the stack never creates access keys or secrets, and `infra/test/` asserts all of this.
   Admin credentials used for `cdk deploy` never go on the phone.
 - `backup-dash` only reads logs and file metadata. It never opens cookie files or `rclone.conf`, and only writes

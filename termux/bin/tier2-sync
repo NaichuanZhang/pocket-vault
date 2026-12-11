@@ -1,0 +1,78 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Tier 2: encrypted, copy-only upload of $BACKUP_ROOT to S3 Deep Archive.
+#
+#   tier2-sync run      upload now (foreground); refuses to run off Wi-Fi
+#   tier2-sync start    same, in the background
+#   tier2-sync status   one-line state (RUNNING / last result)
+#   tier2-sync check    compare local vs archive by name+size (listing only, no retrieval cost)
+#
+# Credentials: ~/.config/pocket-vault/tier2.conf (backup identity: upload only, can't restore or delete).
+# The restore identity lives in restore.conf and is never used here.
+set -uo pipefail
+CONF_DIR="$HOME/.config/pocket-vault"
+[ -f "$CONF_DIR/vault.conf" ] && . "$CONF_DIR/vault.conf"
+ROOT="${BACKUP_ROOT:-/storage/emulated/0/Backup}"
+RCONF="$CONF_DIR/tier2.conf"
+ST="$HOME/.backup-dash/tier2"; mkdir -p "$ST"
+LOG="$ST/upload.log"; STATE="$ST/state.json"; LOCK="$ST/lock"
+REMOTE="vault:"
+# Upload cap so the phone stays reachable (SSH, Tailscale) and the home uplink isn't saturated.
+# rclone --bwlimit syntax, e.g. "4M" or "08:00,2M 23:00,off". Override in vault.conf.
+BWLIMIT="${TIER2_BWLIMIT:-08:00,2M 23:00,6M}"
+
+# Never uploaded: importer scratch, Android trash, thumbnails caches.
+EXCLUDES=(--exclude '.gp-*/**' --exclude '.trashed-*' --exclude '.thumbnails/**' --exclude '.pending-*')
+
+state() {  # state <status> [rc] [note]
+  python3 - "$STATE" "$1" "${2:-}" "${3:-}" <<'PY'
+import json, sys, time, os
+p, status, rc, note = sys.argv[1:5]
+try: s = json.load(open(p))
+except Exception: s = {}
+now = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+s["status"] = status
+if status == "running": s["started"] = now; s.pop("ended", None); s.pop("rc", None)
+else:
+    s["ended"] = now
+    if rc != "": s["rc"] = int(rc)
+    if status == "ok": s["last_ok"] = now
+s["note"] = note
+tmp = p + ".tmp"; json.dump(s, open(tmp, "w"), indent=1); os.replace(tmp, p)
+PY
+}
+
+on_wifi() { termux-wifi-connectioninfo 2>/dev/null | grep -q '"supplicant_state": "COMPLETED"'; }
+
+run() {
+  exec 9>"$LOCK"; flock -n 9 || { echo "already running"; exit 0; }
+  [ -f "$RCONF" ] || { state failed 78 "no $RCONF (see docs/tier2-s3.md)"; echo "missing $RCONF"; exit 78; }
+  if ! on_wifi; then state skipped 75 "not on Wi-Fi"; echo "not on Wi-Fi, skipping"; exit 75; fi
+  termux-wake-lock 2>/dev/null
+  state running
+  echo "=== $(date '+%F %T') tier2 start ($ROOT -> $REMOTE)" >> "$LOG"
+  # --update --use-server-modtime: re-upload only files changed since their last upload, without a HEAD
+  #   per object. Old versions stay in the bucket (versioning), nothing is ever deleted remotely.
+  # 32M chunks: a 1 GB video is 32 PUTs instead of 200 (Deep Archive PUTs are $0.05 / 1,000).
+  rclone --config "$RCONF" copy "$ROOT" "$REMOTE" "${EXCLUDES[@]}" \
+    --update --use-server-modtime --fast-list \
+    --transfers 2 --checkers 4 --s3-chunk-size 32M --s3-upload-concurrency 2 --bwlimit "$BWLIMIT" \
+    --retries 5 --low-level-retries 20 --stats 5m --stats-one-line \
+    --log-file "$LOG" --log-level INFO
+  rc=$?
+  if [ $rc = 0 ]; then state ok 0 ""; else state failed $rc "rclone exit $rc (see $LOG)"; fi
+  echo "=== $(date '+%F %T') tier2 end rc=$rc" >> "$LOG"
+  termux-wake-unlock 2>/dev/null
+  return $rc
+}
+
+case "${1:-status}" in
+  run) run ;;
+  start) nohup "$0" run </dev/null >/dev/null 2>&1 & echo "started" ;;
+  status)
+    if ! flock -n "$LOCK" true 2>/dev/null; then echo "RUNNING since $(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("started","?"))' "$STATE")"
+    elif [ -f "$STATE" ]; then python3 -c 'import json,sys;s=json.load(open(sys.argv[1]));print(s.get("status","?").upper(), s.get("ended",""), s.get("note",""), "| last ok:", s.get("last_ok","never"))' "$STATE"
+    else echo "NEVER RUN"; fi ;;
+  check)
+    rclone --config "$RCONF" check "$ROOT" "$REMOTE" "${EXCLUDES[@]}" --size-only --one-way --fast-list 2>&1 | tail -5 ;;
+  *) sed -n '2,10p' "$0"; exit 2 ;;
+esac
