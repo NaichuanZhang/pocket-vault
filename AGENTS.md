@@ -76,6 +76,8 @@ These are product guarantees. A change that weakens any of them needs an explici
   act, and the restore user may never write. `tier2-sync` uses only `tier2.conf`, never `restore.conf`. The bucket keeps
   `RemovalPolicy.RETAIN`, the stack never creates access keys or secrets, and `infra/test/` asserts all of this.
   Admin credentials used for `cdk deploy` never go on the phone.
+- `vault-index` only reads `$BACKUP_ROOT`, and writes only under its index dir. It never deletes rows for files
+  that left the phone, because the archive still has them.
 - `backup-dash` only reads logs and file metadata. It never opens cookie files or `rclone.conf`, and only writes
   under `~/.backup-dash/`.
 - The dashboard serves only loopback and Tailscale clients. State-changing endpoints stay `POST` and require the
@@ -86,6 +88,7 @@ These are product guarantees. A change that weakens any of them needs an explici
 ### 4. Code style
 
 - The dashboard and importer use the **Python stdlib only**, with no pip dependencies on the phone. Shell scripts
+  `vault-index` is stdlib too, and shells out to Termux packages (`exiftool`, `vipsthumbnail`, `ffmpeg`), never pip.
   are bash, with Termux shebangs (`/data/data/com.termux/files/usr/bin/...`).
 - Configuration comes from `~/.config/pocket-vault/vault.conf` (`BACKUP_ROOT`, `BACKUP_DASH_PORT`). Don't
   hard-code a new path. Add a variable to `config/vault.conf.example` with the current behaviour as its default.

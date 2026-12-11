@@ -60,6 +60,12 @@ run() {
     --log-file "$LOG" --log-level INFO
   rc=$?
   if [ $rc = 0 ]; then state ok 0 ""; else state failed $rc "rclone exit $rc (see $LOG)"; fi
+  # Refresh the photo index (new files, archive status) and mirror it to vault-index:. Its failure
+  # doesn't fail the upload; it is retried after the next one.
+  if [ $rc = 0 ] && [ -x "$HOME/bin/vault-index" ]; then
+    mkdir -p "$HOME/.backup-dash/index"
+    nice -n 10 "$HOME/bin/vault-index" run >> "$HOME/.backup-dash/index/update.log" 2>&1 || echo "index refresh failed (see ~/.backup-dash/index/update.log)" >> "$LOG"
+  fi
   echo "=== $(date '+%F %T') tier2 end rc=$rc" >> "$LOG"
   termux-wake-unlock 2>/dev/null
   return $rc

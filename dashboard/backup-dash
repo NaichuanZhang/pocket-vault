@@ -727,6 +727,110 @@ def scanner_loop():
         time.sleep(SCAN_EVERY)
 
 
+
+# ---------------------------------------------------------------- tier 2 archive + index (read-only)
+import sqlite3
+from urllib.parse import parse_qs, unquote
+TIER2 = os.path.join(DASH, "tier2")
+IDX = os.environ.get("VAULT_INDEX_DIR", os.path.join(HOME, ".local/share/pocket-vault/index"))
+IDX_DB = os.path.join(IDX, "catalog.sqlite")
+THUMB_RE = re.compile(r"^thumbs/\d{4}-\d\d/[0-9a-f]{16}\.jpg$")
+ITEM_COLS = ("path", "source", "kind", "ext", "size", "sha256", "mime", "taken_at", "taken_src", "width", "height", "duration",
+             "make", "model", "lens", "iso", "fnumber", "exposure", "focal_length", "gps_lat", "gps_lon", "gps_alt", "live_pair",
+             "title", "description", "people", "albums", "dup_of", "thumb", "thumb_err", "indexed_at", "s3_key", "s3_size",
+             "s3_uploaded", "s3_seen")
+GRID_COLS = ("path", "kind", "taken_at", "thumb", "duration", "live_pair", "s3_key", "dup_of")
+
+
+def idx_db():
+    if not os.path.exists(IDX_DB):
+        return None
+    c = sqlite3.connect("file:%s?mode=ro" % IDX_DB, uri=True, timeout=5)
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def index_stats():
+    c = idx_db()
+    if not c:
+        return None
+    try:
+        r = c.execute("SELECT COUNT(*) n, COALESCE(SUM(size),0) b, SUM(kind!='other') media, SUM(thumb IS NOT NULL) thumbs,"
+                      " SUM(gps_lat IS NOT NULL) gps, SUM(s3_key IS NOT NULL) in_s3, SUM(live_pair IS NOT NULL AND kind!='video') live,"
+                      " MIN(CASE WHEN kind!='other' THEN substr(taken_at,1,4) END) y0, MAX(CASE WHEN kind!='other' THEN substr(taken_at,1,4) END) y1"
+                      " FROM files").fetchone()
+        meta = dict(c.execute("SELECT k, v FROM meta").fetchall())
+        return dict(r) | {"updated_at": meta.get("updated_at"), "s3_listed_at": meta.get("s3_listed_at"),
+                          "mirrored_at": meta.get("mirrored_at")}
+    except sqlite3.Error as e:
+        return {"error": str(e)}
+    finally:
+        c.close()
+
+
+def archive_status():
+    try:
+        st = json.loads(read(os.path.join(TIER2, "state.json"), "{}") or "{}")
+    except Exception:
+        st = {}
+    log = os.path.join(TIER2, "upload.log")
+    copied = 0
+    last_start = None
+    if os.path.exists(log):
+        lines = tail_lines(log, 200000)
+        for i in range(len(lines) - 1, -1, -1):
+            if " tier2 start " in lines[i]:
+                last_start = i
+                break
+        copied = sum(1 for l in lines[last_start or 0:] if "Copied (" in l)
+    running = bool([x for x in run(["pgrep", "-f", "tier2.conf copy"]).split() if x != str(os.getpid())])
+    ix_running = bool([x for x in run(["pgrep", "-f", "bin/vault-index"]).split() if x != str(os.getpid())])
+    return {"configured": os.path.exists(os.path.join(HOME, ".config/pocket-vault/tier2.conf")),
+            "state": st, "running": running, "copied_this_run": copied, "index": index_stats(), "index_running": ix_running,
+            "recovery_sheet_present": os.path.exists(os.path.join(HOME, ".config/pocket-vault/tier2-recovery.txt"))}
+
+
+def index_api(path, q):
+    c = idx_db()
+    if not c:
+        return {"error": "no index yet"}
+    try:
+        if path == "/api/index/months":
+            return [dict(r) for r in c.execute(
+                "SELECT substr(taken_at,1,7) m, COUNT(*) n, SUM(kind='video') videos FROM files WHERE kind!='other'"
+                " AND (live_pair IS NULL OR kind!='video') GROUP BY 1 ORDER BY 1 DESC")]
+        if path == "/api/index/month":
+            m = (q.get("m") or [""])[0]
+            if not re.match(r"^\d{4}-\d\d$", m):
+                return {"error": "bad month"}
+            return [dict(r) for r in c.execute(
+                "SELECT %s FROM files WHERE kind!='other' AND substr(taken_at,1,7)=? AND (live_pair IS NULL OR kind!='video')"
+                " ORDER BY taken_at" % ",".join(GRID_COLS), (m,))]
+        if path == "/api/index/search":
+            t = (q.get("q") or [""])[0].strip()[:80]
+            if len(t) < 2:
+                return []
+            like = "%" + t + "%"
+            return [dict(r) for r in c.execute(
+                "SELECT %s FROM files WHERE kind!='other' AND (path LIKE ?1 OR title LIKE ?1 OR description LIKE ?1 OR model LIKE ?1"
+                " OR people LIKE ?1 OR albums LIKE ?1 OR taken_at LIKE ?1) ORDER BY taken_at DESC LIMIT 300" % ",".join(GRID_COLS), (like,))]
+        if path == "/api/index/item":
+            p = (q.get("path") or [""])[0]
+            r = c.execute("SELECT %s, exif_json FROM files WHERE path=?" % ",".join(ITEM_COLS), (p,)).fetchone()
+            if not r:
+                return {"error": "not found"}
+            d = dict(r)
+            try:
+                d["exif"] = json.loads(d.pop("exif_json") or "{}")
+            except ValueError:
+                d["exif"] = {}
+            return d
+    except sqlite3.Error as e:
+        return {"error": str(e)}
+    finally:
+        c.close()
+    return {"error": "unknown"}
+
 # ---------------------------------------------------------------- status
 def status():
     with _lock:
@@ -757,6 +861,18 @@ def status():
                            "msg": "%s expires in ~%s days - run %s" % (l["name"], round(l["expires_in_days"]), l["fix"])})
     if dr["last_exit"] not in (None, "0"):
         alerts.append({"level": "bad", "msg": "last drive-sync exit code %s" % dr["last_exit"]})
+    ar = archive_status()
+    if ar["configured"]:
+        last_ok = (ar["state"] or {}).get("last_ok")
+        if ar["state"].get("status") == "failed":
+            alerts.append({"level": "warn", "msg": "last upload to the S3 archive failed: %s" % (ar["state"].get("note") or "see log")})
+        elif last_ok and not ar["running"]:
+            try:
+                age = (now_utc() - datetime.strptime(last_ok, "%Y-%m-%dT%H:%M:%S%z")).total_seconds()
+                if age > 3 * 86400:
+                    alerts.append({"level": "warn", "msg": "nothing uploaded to the S3 archive for %s" % fmt_age(age)})
+            except ValueError:
+                pass
     sto = storage()
     if sto.get("free") and sto["free"] < 20 * 2**30:
         alerts.append({"level": "warn", "msg": "less than 20 GB free on shared storage"})
@@ -770,6 +886,7 @@ def status():
         "nightly": nl,
         "retry": retry_status(),
         "gphotos": gphotos_status(),
+        "archive": ar,
         "photos": ph,
         "drive": dr,
         "data": data_exports(),
@@ -825,13 +942,35 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, read(os.path.join(os.path.dirname(os.path.realpath(__file__)), "backup-dash.html"), "missing backup-dash.html"), "text/html; charset=utf-8")
             if path == "/api/status":
                 return self.send(200, json.dumps(status()), "application/json")
+            if path == "/gallery":
+                return self.send(200, read(os.path.join(os.path.dirname(os.path.realpath(__file__)), "backup-dash-gallery.html"), "missing backup-dash-gallery.html"), "text/html; charset=utf-8")
+            if path.startswith("/api/index/"):
+                q = parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
+                return self.send(200, json.dumps(index_api(path, q)), "application/json")
+            if path.startswith("/thumb/"):
+                rel = unquote(path[len("/thumb/"):])
+                if not THUMB_RE.match(rel):
+                    return self.send(404, "not found\n", "text/plain")
+                try:
+                    with open(os.path.join(IDX, rel), "rb") as f:
+                        b = f.read()
+                except OSError:
+                    return self.send(404, "not found\n", "text/plain")
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(b)))
+                self.send_header("Cache-Control", "private, max-age=86400")  # content-addressed name
+                self.end_headers()
+                return self.wfile.write(b)
             if path == "/api/changes":
                 return self.send(200, json.dumps(changes()), "application/json")
             if path == "/api/log":
                 q = dict(x.split("=", 1) for x in self.path.split("?", 1)[1].split("&") if "=" in x) if "?" in self.path else {}
                 logs = {"nightly": os.path.join(LOGS, "nightly.log"), "drive": os.path.join(LOGS, "drive.log"),
                         "photos": os.path.join(LOGS, "sync.log"), "watchdog": os.path.join(SVLOG, "watchdog/current"),
-                        "gphotos": os.path.join(DASH, "gphotos-import.log")}
+                        "gphotos": os.path.join(DASH, "gphotos-import.log"),
+                        "archive": os.path.join(DASH, "tier2", "upload.log"),
+                        "index": os.path.join(DASH, "index", "update.log")}
                 p = logs.get(q.get("name", ""))
                 if not p:
                     return self.send(404, "unknown log\n", "text/plain")

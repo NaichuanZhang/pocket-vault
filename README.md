@@ -6,12 +6,13 @@ pocket-vault runs in [Termux](https://termux.dev) on a phone that stays plugged 
 everything reachable in iCloud (Photos, Drive, Contacts, Calendars, Reminders, Notes) onto the phone. It also
 imports a one-time Google Photos Takeout and drops exact duplicates. A small dashboard app on the phone shows, in
 plain English, what ran, what failed and what changed, and it retries failed nights by itself. A second tier
-(encrypted, append-only S3 Glacier Deep Archive plus a browsable index) is designed and documented, but not built yet.
+keeps an encrypted, append-only copy in S3 Glacier Deep Archive, plus a thumbnail index on the phone, so you can browse
+everything without paying for a restore.
 
 <p align="center"><img src="docs/img/dashboard.png" width="300" alt="Backup Status app on the phone"></p>
 
 > **Status:** tier 1 (iCloud → phone, Google Takeout → phone, dashboard, retries, Android app) runs daily on a
-> HarmonyOS 4.2 / Android 12 phone. Tier 2 (phone → S3): the AWS side is [code](infra/README.md) (CDK); the phone-side upload job is a [design](docs/tier2-s3.md).
+> HarmonyOS 4.2 / Android 12 phone. Tier 2 (phone → S3): the AWS side is [code](infra/README.md) (CDK), the upload is `tier2-sync` and the index is `vault-index` ([docs](docs/tier2-s3.md)).
 
 ## Why
 

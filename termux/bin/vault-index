@@ -1,0 +1,588 @@
+#!/data/data/com.termux/files/usr/bin/python3
+"""vault-index: searchable catalog + thumbnails of everything under $BACKUP_ROOT.
+
+The archive in S3 Deep Archive can't be read without a paid, 12-48 h restore, so this index is what you
+browse instead. It lives on the phone and is mirrored (encrypted, S3 Standard) to vault-index: so it
+survives losing the phone.
+
+    vault-index update    scan for new/changed files, read metadata, hash, make thumbnails
+    vault-index s3        record which files are in the archive (bucket listing only, no retrieval)
+    vault-index mirror    pack thumbnails per month and upload index + thumbs to vault-index:
+    vault-index run       update + s3 + mirror (what tier2-sync calls after a good upload)
+    vault-index stats     counts by source / kind / year, coverage of thumbs, GPS, archive
+    vault-index find TEXT search path, title, description, camera, people, albums
+
+Layout ($VAULT_INDEX_DIR, default ~/.local/share/pocket-vault/index):
+    catalog.sqlite             one row per file (table `files`), full exiftool JSON in `exif_json`
+    thumbs/YYYY-MM/<sha16>.jpg 320 px JPEG thumbnails / video poster frames, content-addressed
+    pack/                      staging for the mirror: catalog.sqlite snapshot + thumbs/YYYY-MM.zip
+
+Needs: exiftool, libvips (vipsthumbnail), ffmpeg (`pkg install exiftool libvips ffmpeg`).
+Read-only towards $BACKUP_ROOT: never writes, moves or deletes anything there.
+"""
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+
+HOME = os.path.expanduser("~")
+CONF_DIR = os.path.join(HOME, ".config", "pocket-vault")
+
+
+def load_conf():
+    conf = {}
+    p = os.path.join(CONF_DIR, "vault.conf")
+    if os.path.exists(p):
+        with open(p, encoding="utf-8", errors="replace") as fh:
+            lines = fh.read().splitlines()
+        for line in lines:
+            m = re.match(r'\s*([A-Z0-9_]+)=["\']?([^"\'#\n]*)', line)
+            if m:
+                conf[m.group(1)] = m.group(2).strip()
+    return conf
+
+
+CONF = load_conf()
+_x = lambda v: os.path.expanduser(os.path.expandvars(v)) if v else v
+ROOT = _x(os.environ.get("BACKUP_ROOT") or CONF.get("BACKUP_ROOT")) or "/storage/emulated/0/Backup"
+IDX = _x(os.environ.get("VAULT_INDEX_DIR") or CONF.get("VAULT_INDEX_DIR")) or os.path.join(HOME, ".local/share/pocket-vault/index")
+DB = os.path.join(IDX, "catalog.sqlite")
+THUMBS = os.path.join(IDX, "thumbs")
+PACK = os.path.join(IDX, "pack")
+RCLONE_CONF = os.path.join(CONF_DIR, "tier2.conf")
+THUMB_PX = 320
+SCHEMA = 1
+
+IMAGE = {".jpg", ".jpeg", ".heic", ".heif", ".png", ".gif", ".webp", ".tif", ".tiff", ".bmp", ".dng"}
+RAW = {".nef", ".cr2", ".cr3", ".arw", ".raf", ".orf", ".rw2"}
+VIDEO = {".mov", ".mp4", ".m4v", ".3gp", ".avi", ".mkv", ".mts"}
+# Mirrors tier2-sync's excludes, so the index describes exactly what gets archived.
+SKIP_DIR = re.compile(r"^(\.gp-|\.trashed-|\.thumbnails$|\.pending-)")
+SKIP_FILE = re.compile(r"^(\.trashed-|\.pending-)")
+
+COLUMNS = """
+    path TEXT PRIMARY KEY,          -- relative to BACKUP_ROOT
+    source TEXT,                    -- icloud-photos | google-photos | icloud-drive | icloud-data | other
+    kind TEXT,                      -- image | raw | video | other
+    ext TEXT, size INTEGER, mtime REAL, sha256 TEXT, mime TEXT,
+    taken_at TEXT,                  -- ISO 8601, with offset when known
+    taken_src TEXT,                 -- exif | quicktime | google | mtime
+    width INTEGER, height INTEGER, orientation INTEGER, duration REAL,
+    make TEXT, model TEXT, lens TEXT, iso REAL, fnumber REAL, exposure REAL, focal_length REAL,
+    gps_lat REAL, gps_lon REAL, gps_alt REAL,
+    content_id TEXT,                -- Apple ContentIdentifier (pairs a Live Photo's image and video)
+    live_pair TEXT,                 -- path of the other half of a Live Photo
+    title TEXT, description TEXT, people TEXT, albums TEXT,   -- people/albums: JSON arrays
+    dup_of TEXT,                    -- earlier path with the same sha256
+    thumb TEXT,                     -- thumbs/YYYY-MM/<sha16>.jpg, NULL if none could be made
+    thumb_err TEXT,
+    exif_json TEXT,                 -- full exiftool -json -G -n output for the file
+    indexed_at TEXT,
+    s3_key TEXT,                    -- encrypted object key under the bucket's data/ prefix
+    s3_size INTEGER, s3_uploaded TEXT, s3_seen TEXT,
+    on_phone INTEGER DEFAULT 1      -- 0 once the file is gone from the phone (it stays in the archive)
+"""
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+def now_iso():
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def db():
+    os.makedirs(IDX, exist_ok=True)
+    c = sqlite3.connect(DB)
+    c.execute("PRAGMA journal_mode=WAL")
+    c.execute(f"CREATE TABLE IF NOT EXISTS files ({COLUMNS})")
+    # forward-only schema upgrades: add any column this version knows and the database lacks
+    have = {r[1] for r in c.execute("PRAGMA table_info(files)")}
+    for line in COLUMNS.splitlines():
+        for part in re.sub(r"--.*", "", line).split(","):
+            m = re.match(r"\s*([a-z0-9_]+)\s+([A-Z]+.*)$", part.strip())
+            if m and m.group(1) not in have:
+                c.execute(f"ALTER TABLE files ADD COLUMN {m.group(1)} {m.group(2)}")
+                have.add(m.group(1))
+    c.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)")
+    for col in ("sha256", "taken_at", "content_id", "source", "s3_key"):
+        c.execute(f"CREATE INDEX IF NOT EXISTS ix_{col} ON files({col})")
+    c.execute("INSERT OR REPLACE INTO meta VALUES ('schema', ?)", (str(SCHEMA),))
+    return c
+
+
+def source_of(rel):
+    top = rel.split("/", 1)[0]
+    return {"iCloud-Photos": "icloud-photos", "Google-Photos": "google-photos", "iCloud-Drive": "icloud-drive",
+            "iCloud-Drive-archive": "icloud-drive", "iCloud-Data": "icloud-data"}.get(top, "other")
+
+
+def kind_of(ext):
+    return "image" if ext in IMAGE else "raw" if ext in RAW else "video" if ext in VIDEO else "other"
+
+
+def walk():
+    for d, dirs, files in os.walk(ROOT):
+        dirs[:] = sorted(x for x in dirs if not SKIP_DIR.match(x))
+        for f in sorted(files):
+            if SKIP_FILE.match(f):
+                continue
+            p = os.path.join(d, f)
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            yield os.path.relpath(p, ROOT), st
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+# ---------------------------------------------------------------- metadata
+
+def exiftool_batch(paths):
+    """Full metadata for many files in one exiftool process. Returns {abs path: dict}."""
+    if not paths:
+        return {}
+    with tempfile.NamedTemporaryFile("w", delete=False, suffix=".args", encoding="utf-8") as a:
+        a.write("\n".join(paths) + "\n")
+    try:
+        r = subprocess.run(["exiftool", "-json", "-G", "-n", "-a", "-api", "largefilesupport=1", "-charset", "filename=utf8",
+                            "-@", a.name], capture_output=True, text=True, timeout=1800)
+    finally:
+        os.unlink(a.name)
+    try:
+        rows = json.loads(r.stdout or "[]")
+    except ValueError:
+        rows = []
+    return {row.get("SourceFile"): row for row in rows}
+
+
+def first(m, *keys):
+    for k in keys:
+        if k in m:
+            v = m[k]
+            if v not in (None, "", "0000:00:00 00:00:00"):
+                return v
+        else:  # match the tag name in any group, e.g. "EXIF:Model" for "Model"
+            for mk, v in m.items():
+                if mk.split(":", 1)[-1] == k and v not in (None, "", "0000:00:00 00:00:00"):
+                    return v
+    return None
+
+
+def parse_exif_time(v, offset=None):
+    if not isinstance(v, str):
+        return None
+    m = re.match(r"(\d{4}):(\d\d):(\d\d)[ T](\d\d):(\d\d):(\d\d)(\.\d+)?\s*(Z|[+-]\d\d:?\d\d)?", v)
+    if not m or m.group(1) in ("0000", "1904", "1970"):
+        return None
+    y, mo, d, h, mi, s = (int(x) for x in m.groups()[:6])
+    try:
+        t = dt.datetime(y, mo, d, h, mi, s)
+    except ValueError:
+        return None
+    off = m.group(8) or offset
+    if off == "Z":
+        return t.replace(tzinfo=dt.timezone.utc).isoformat()
+    if isinstance(off, str) and re.match(r"^[+-]\d\d:?\d\d$", off):
+        sign = 1 if off[0] == "+" else -1
+        hh, mm = int(off[1:3]), int(off[-2:])
+        return t.replace(tzinfo=dt.timezone(sign * dt.timedelta(hours=hh, minutes=mm))).isoformat()
+    return t.isoformat()
+
+
+def num(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def fields_from_exif(m, kind):
+    out = {}
+    off = first(m, "OffsetTimeOriginal", "OffsetTime")
+    t = None
+    if kind in ("image", "raw"):
+        t = parse_exif_time(first(m, "DateTimeOriginal", "SubSecDateTimeOriginal", "CreateDate"), off)
+        if t:
+            out["taken_src"] = "exif"
+    if not t and kind == "video":
+        # QuickTime CreationDate (Apple) carries the offset; CreateDate is UTC by spec.
+        t = parse_exif_time(first(m, "Keys:CreationDate", "QuickTime:CreationDate", "UserData:DateTimeOriginal"))
+        if not t:
+            u = parse_exif_time(first(m, "QuickTime:CreateDate", "CreateDate"), "Z")
+            t = u
+        if t:
+            out["taken_src"] = "quicktime"
+    if not t:
+        t = parse_exif_time(first(m, "DateTimeOriginal", "CreateDate"), off)
+        if t:
+            out["taken_src"] = "exif"
+    out["taken_at"] = t
+    w = num(first(m, "ImageWidth", "ExifImageWidth"))
+    h = num(first(m, "ImageHeight", "ExifImageHeight"))
+    out["width"], out["height"] = (int(w) if w else None), (int(h) if h else None)
+    out["orientation"] = int(num(first(m, "Orientation")) or 0) or None
+    out["duration"] = num(first(m, "Duration", "MediaDuration", "TrackDuration"))
+    out["make"] = first(m, "Make")
+    out["model"] = first(m, "Model")
+    out["lens"] = first(m, "LensModel", "LensID", "Lens")
+    out["iso"] = num(first(m, "ISO"))
+    out["fnumber"] = num(first(m, "FNumber", "Aperture"))
+    out["exposure"] = num(first(m, "ExposureTime", "ShutterSpeed"))
+    out["focal_length"] = num(first(m, "FocalLength"))
+    lat, lon = num(first(m, "Composite:GPSLatitude", "GPSLatitude")), num(first(m, "Composite:GPSLongitude", "GPSLongitude"))
+    if lat is not None and lon is not None and not (lat == 0 and lon == 0):
+        out["gps_lat"], out["gps_lon"] = lat, lon
+        out["gps_alt"] = num(first(m, "Composite:GPSAltitude", "GPSAltitude"))
+    if out.get("make") is None and out.get("model") is None:
+        out["make"] = first(m, "Keys:Make", "QuickTime:Make")
+        out["model"] = first(m, "Keys:Model", "QuickTime:Model")
+    out["content_id"] = first(m, "Apple:ContentIdentifier", "MakerNotes:ContentIdentifier", "Keys:ContentIdentifier",
+                              "QuickTime:ContentIdentifier", "ContentIdentifier")
+    out["mime"] = first(m, "File:MIMEType", "MIMEType")
+    return out
+
+
+def google_meta():
+    """Sidecar metadata recorded by gphotos-import, keyed by the saved path."""
+    out = {}
+    d = os.path.join(ROOT, "Google-Photos", "_takeout")
+    if not os.path.isdir(d):
+        return out
+    for f in sorted(os.listdir(d)):
+        if not f.endswith(".jsonl"):
+            continue
+        with open(os.path.join(d, f), encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if r.get("saved_as"):
+                    out[r["saved_as"]] = r
+    return out
+
+
+# ---------------------------------------------------------------- thumbnails
+
+def month_of(taken, mtime):
+    if taken and re.match(r"\d{4}-\d\d", taken):
+        return taken[:7]
+    return time.strftime("%Y-%m", time.localtime(mtime))
+
+
+def make_thumb(abs_path, kind, ext, out_path):
+    """Write a 320 px JPEG to out_path. Returns None on success or a short error string."""
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    tmp = out_path + ".tmp.jpg"
+
+    def vips(src):
+        r = subprocess.run(["vipsthumbnail", src, "--size", f"{THUMB_PX}x{THUMB_PX}", "-o", f"{tmp}[Q=72,strip]"],
+                           capture_output=True, text=True, timeout=120)
+        return r.returncode == 0 and os.path.exists(tmp), r.stderr.strip()[-200:]
+
+    try:
+        if kind == "image":
+            ok, err = vips(abs_path)
+            if not ok and ext in (".heic", ".heif"):
+                # some HEICs vips can't open: fall back to ffmpeg's HEIF demuxer
+                ok, err = ffmpeg_frame(abs_path, tmp, seek=None)
+        elif kind == "raw":
+            # use the camera's embedded JPEG preview: fast and colour-correct
+            with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as pv:
+                pass
+            try:
+                for tag in ("-JpgFromRaw", "-PreviewImage", "-OtherImage", "-ThumbnailImage"):
+                    with open(pv.name, "wb") as fh:
+                        subprocess.run(["exiftool", "-b", tag, abs_path], stdout=fh, stderr=subprocess.DEVNULL, timeout=120)
+                    if os.path.getsize(pv.name) > 1024:
+                        break
+                ok, err = vips(pv.name) if os.path.getsize(pv.name) > 1024 else (False, "no embedded preview")
+            finally:
+                os.unlink(pv.name)
+        elif kind == "video":
+            ok, err = ffmpeg_frame(abs_path, tmp, seek=1.0)
+            if not ok:
+                ok, err = ffmpeg_frame(abs_path, tmp, seek=0)
+        else:
+            return "not media"
+        if ok:
+            os.replace(tmp, out_path)
+            return None
+        return (err or "failed")[:200]
+    except subprocess.TimeoutExpired:
+        return "timeout"
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def ffmpeg_frame(src, dst, seek):
+    cmd = ["ffmpeg", "-v", "error", "-y"]
+    if seek:
+        cmd += ["-ss", str(seek)]
+    cmd += ["-i", src, "-frames:v", "1", "-vf",
+            f"scale='if(gt(iw,ih),{THUMB_PX},-2)':'if(gt(iw,ih),-2,{THUMB_PX})'", "-q:v", "5", dst]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    return r.returncode == 0 and os.path.exists(dst) and os.path.getsize(dst) > 0, r.stderr.strip()[-200:]
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_update(limit=None):
+    c = db()
+    known = {r[0]: (r[1], r[2]) for r in c.execute("SELECT path, size, mtime FROM files")}
+    seen, todo = set(), []
+    for rel, st in walk():
+        seen.add(rel)
+        if known.get(rel) != (st.st_size, st.st_mtime):
+            todo.append((rel, st))
+    gone = [p for p in known if p not in seen]
+    if gone:
+        # The file left the phone (e.g. a pruned iCloud-Data snapshot). It is still in the archive, so keep the
+        # row and flag it rather than forgetting what the archive holds.
+        c.executemany("UPDATE files SET on_phone = 0 WHERE path = ?", [(p,) for p in gone])
+    if limit:
+        todo = todo[:limit]
+    log(f"{len(seen)} files on phone, {len(todo)} new/changed, {len(gone)} no longer on phone")
+    if not todo:
+        c.commit()
+        return
+    gmeta = google_meta()
+    by_sha = {r[0]: r[1] for r in c.execute("SELECT sha256, MIN(path) FROM files WHERE sha256 IS NOT NULL GROUP BY sha256")}
+    t0, done, thumbs = time.time(), 0, 0
+    for i in range(0, len(todo), 100):
+        chunk = todo[i:i + 100]
+        media = [os.path.join(ROOT, rel) for rel, _ in chunk if kind_of(os.path.splitext(rel)[1].lower()) != "other"]
+        meta = exiftool_batch(media)
+        rows = []
+        for rel, st in chunk:
+            ap = os.path.join(ROOT, rel)
+            ext = os.path.splitext(rel)[1].lower()
+            kind = kind_of(ext)
+            try:
+                h = sha256(ap)
+            except OSError as e:
+                log("skip (unreadable)", rel, e)
+                continue
+            m = meta.get(ap, {})
+            f = fields_from_exif(m, kind) if m else {}
+            g = gmeta.get(rel)
+            if g:
+                if not f.get("taken_at") and g.get("taken"):
+                    f["taken_at"], f["taken_src"] = g["taken"], "google"
+                geo = g.get("geo") or {}
+                if f.get("gps_lat") is None and geo.get("latitude") not in (None, 0) and geo.get("longitude") not in (None, 0):
+                    f["gps_lat"], f["gps_lon"], f["gps_alt"] = geo["latitude"], geo["longitude"], geo.get("altitude")
+                f["title"], f["description"] = g.get("title"), g.get("description")
+                if g.get("people"):
+                    f["people"] = json.dumps(g["people"], ensure_ascii=False)
+            alb = []
+            if g and g.get("album"):
+                alb.append(g["album"])
+            f["albums"] = json.dumps(sorted(set(alb)), ensure_ascii=False) if alb else None
+            if not f.get("taken_at"):
+                f["taken_at"], f["taken_src"] = dt.datetime.fromtimestamp(st.st_mtime).astimezone().isoformat(timespec="seconds"), "mtime"
+            dup = by_sha.get(h)
+            if dup and dup != rel:
+                f["dup_of"] = dup
+            else:
+                by_sha[h] = rel
+            thumb, terr = None, None
+            if kind != "other":
+                tp = os.path.join("thumbs", month_of(f["taken_at"], st.st_mtime), h[:16] + ".jpg")
+                if os.path.exists(os.path.join(IDX, tp)):
+                    thumb = tp
+                else:
+                    terr = make_thumb(ap, kind, ext, os.path.join(IDX, tp))
+                    thumb = None if terr else tp
+                    thumbs += 0 if terr else 1
+            row = dict(path=rel, source=source_of(rel), kind=kind, ext=ext, size=st.st_size, mtime=st.st_mtime, sha256=h, on_phone=1,
+                       thumb=thumb, thumb_err=terr, indexed_at=now_iso(),
+                       exif_json=json.dumps(m, ensure_ascii=False, separators=(",", ":")) if m else None, **f)
+            rows.append(row)
+        for row in rows:
+            cols = list(row)
+            c.execute(f"INSERT INTO files ({','.join(cols)}) VALUES ({','.join('?' * len(cols))}) "
+                      f"ON CONFLICT(path) DO UPDATE SET {','.join(f'{k}=excluded.{k}' for k in cols if k != 'path')}",
+                      [row[k] for k in cols])
+        c.commit()
+        done += len(chunk)
+        rate = done / max(1e-6, time.time() - t0)
+        log(f"{done}/{len(todo)} indexed, {thumbs} thumbs, {rate:.1f} files/s, eta {int((len(todo) - done) / max(rate, 1e-6) / 60)} min")
+    pair_live_photos(c)
+    c.execute("INSERT OR REPLACE INTO meta VALUES ('updated_at', ?)", (now_iso(),))
+    c.commit()
+
+
+def pair_live_photos(c):
+    """Link each Live Photo's still and video: same Apple ContentIdentifier, else same stem in the same folder."""
+    c.execute("UPDATE files SET live_pair = NULL")
+    pairs = 0
+    for cid, in c.execute("SELECT content_id FROM files WHERE content_id IS NOT NULL GROUP BY content_id HAVING COUNT(*) >= 2").fetchall():
+        rows = c.execute("SELECT path, kind FROM files WHERE content_id = ? AND dup_of IS NULL", (cid,)).fetchall()
+        stills = [p for p, k in rows if k in ("image", "raw")]
+        vids = [p for p, k in rows if k == "video"]
+        if stills and vids:
+            c.execute("UPDATE files SET live_pair = ? WHERE path = ?", (vids[0], stills[0]))
+            c.execute("UPDATE files SET live_pair = ? WHERE path = ?", (stills[0], vids[0]))
+            pairs += 1
+    # Fallback (Google exports drop the identifier): IMG_1234.HEIC + IMG_1234.MOV / IMG_1234_HEVC.MOV, short video.
+    stills = {}
+    for p, in c.execute("SELECT path FROM files WHERE kind IN ('image','raw') AND live_pair IS NULL"):
+        stem = os.path.splitext(p)[0]
+        stills[stem.lower()] = p
+    for p, dur in c.execute("SELECT path, duration FROM files WHERE kind = 'video' AND live_pair IS NULL AND (duration IS NULL OR duration <= 4)").fetchall():
+        stem = re.sub(r"_HEVC$", "", os.path.splitext(p)[0], flags=re.I).lower()
+        s = stills.get(stem)
+        if s:
+            c.execute("UPDATE files SET live_pair = ? WHERE path = ?", (p, s))
+            c.execute("UPDATE files SET live_pair = ? WHERE path = ?", (s, p))
+            pairs += 1
+    log(f"{pairs} live photo pairs")
+
+
+def cmd_s3():
+    """Fill s3_* from a listing of vault: (decrypted names) with --encrypted keys. List requests only."""
+    c = db()
+    r = subprocess.run(["rclone", "--config", RCLONE_CONF, "lsjson", "-R", "--files-only", "--fast-list", "--encrypted",
+                        "--no-mimetype", "vault:"], capture_output=True, text=True, timeout=3600)
+    if r.returncode != 0:
+        sys.exit("rclone lsjson failed: " + r.stderr.strip()[-400:])
+    items = json.loads(r.stdout or "[]")
+    ts = now_iso()
+    n = 0
+    for it in items:
+        cur = c.execute("UPDATE files SET s3_key = ?, s3_size = ?, s3_uploaded = ?, s3_seen = ? WHERE path = ?",
+                        ("data/" + it.get("EncryptedPath", ""), it.get("Size"), it.get("ModTime"), ts, it["Path"]))
+        n += cur.rowcount
+    c.execute("INSERT OR REPLACE INTO meta VALUES ('s3_listed_at', ?)", (ts,))
+    c.commit()
+    total = c.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+    log(f"{len(items)} objects in the archive, {n}/{total} indexed files matched")
+
+
+def cmd_mirror():
+    """Pack thumbs per month (only months that changed) + a consistent catalog snapshot; upload to vault-index:."""
+    os.makedirs(os.path.join(PACK, "thumbs"), exist_ok=True)
+    changed = 0
+    if os.path.isdir(THUMBS):
+        for month in sorted(os.listdir(THUMBS)):
+            src = os.path.join(THUMBS, month)
+            if not os.path.isdir(src):
+                continue
+            z = os.path.join(PACK, "thumbs", month + ".zip")
+            names = sorted(os.listdir(src))
+            newest = max((os.path.getmtime(os.path.join(src, x)) for x in names), default=0)
+            if os.path.exists(z) and os.path.getmtime(z) >= newest:
+                with zipfile.ZipFile(z) as zf:
+                    if len(zf.namelist()) == len(names):
+                        continue
+            tmp = z + ".tmp"
+            with zipfile.ZipFile(tmp, "w", zipfile.ZIP_STORED) as zf:  # JPEGs don't compress
+                for x in names:
+                    zf.write(os.path.join(src, x), x)
+            os.replace(tmp, z)
+            changed += 1
+    c = db()
+    snap = os.path.join(PACK, "catalog.sqlite")
+    if os.path.exists(snap):
+        os.unlink(snap)
+    c.execute("VACUUM INTO ?", (snap,))
+    c.close()
+    log(f"packed {changed} changed month(s); uploading")
+    r = subprocess.run(["rclone", "--config", RCLONE_CONF, "copy", PACK, "vault-index:", "--checksum", "--transfers", "2",
+                        "--s3-chunk-size", "16M", "--retries", "5", "--stats-one-line", "-v"], capture_output=True, text=True)
+    sys.stdout.write("\n".join(l for l in r.stderr.splitlines() if "Copied" in l or "ERROR" in l)[-2000:] + "\n")
+    if r.returncode != 0:
+        sys.exit(f"mirror upload failed (rclone exit {r.returncode})")
+    c = db()
+    c.execute("INSERT OR REPLACE INTO meta VALUES ('mirrored_at', ?)", (now_iso(),))
+    c.commit()
+    log("mirror ok")
+
+
+def cmd_stats():
+    c = db()
+    q = lambda s, *a: c.execute(s, a).fetchall()
+    total, size = q("SELECT COUNT(*), COALESCE(SUM(size),0) FROM files")[0]
+    print(f"{total} files, {size / 1e9:.1f} GB  ({DB})")
+    for k, v in q("SELECT k, v FROM meta ORDER BY k"):
+        print(f"  {k}: {v}")
+    print("\nby source / kind:")
+    for r in q("SELECT source, kind, COUNT(*), ROUND(SUM(size)/1e9,2), SUM(thumb IS NOT NULL), SUM(gps_lat IS NOT NULL), "
+               "SUM(s3_key IS NOT NULL), SUM(dup_of IS NOT NULL) FROM files GROUP BY 1,2 ORDER BY 1,2"):
+        print(f"  {r[0]:<14} {r[1]:<6} {r[2]:>6} files {r[3]:>7} GB  thumbs {r[4]:>6}  gps {r[5]:>6}  in S3 {r[6]:>6}  dups {r[7]:>5}")
+    print("\nmedia by year (taken):")
+    print("  " + "  ".join(f"{y}:{n}" for y, n in q("SELECT substr(taken_at,1,4), COUNT(*) FROM files WHERE kind != 'other' GROUP BY 1 ORDER BY 1")))
+    pairs = q("SELECT COUNT(*) FROM files WHERE live_pair IS NOT NULL AND kind != 'video'")[0][0]
+    print(f"\nlive photo pairs: {pairs}")
+    errs = q("SELECT thumb_err, COUNT(*) FROM files WHERE thumb_err IS NOT NULL GROUP BY 1 ORDER BY 2 DESC LIMIT 5")
+    if errs:
+        print("thumbnail failures:", "; ".join(f"{n}× {e[:60]}" for e, n in errs))
+
+
+def cmd_find(text):
+    c = db()
+    like = f"%{text}%"
+    for r in c.execute("SELECT taken_at, path, model, title, gps_lat, gps_lon FROM files WHERE path LIKE ?1 OR title LIKE ?1 "
+                       "OR description LIKE ?1 OR model LIKE ?1 OR people LIKE ?1 OR albums LIKE ?1 ORDER BY taken_at LIMIT 200",
+                       (like,)):
+        print("  ".join("" if x is None else str(x) for x in r))
+
+
+def take_lock():
+    os.makedirs(IDX, exist_ok=True)
+    fh = open(os.path.join(IDX, "lock"), "w")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        sys.exit("vault-index is already running")
+    return fh
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else "stats"
+    _lock = take_lock() if cmd in ("update", "s3", "mirror", "run") else None  # noqa: F841 (held until exit)
+    for tool in ("exiftool", "vipsthumbnail", "ffmpeg"):
+        if cmd == "update" and not shutil.which(tool):
+            sys.exit(f"missing {tool}: pkg install exiftool libvips ffmpeg")
+    if cmd == "update":
+        cmd_update(int(argv[2]) if len(argv) > 2 else None)
+    elif cmd == "s3":
+        cmd_s3()
+    elif cmd == "mirror":
+        cmd_mirror()
+    elif cmd == "run":
+        cmd_update()
+        cmd_s3()
+        cmd_mirror()
+    elif cmd == "stats":
+        cmd_stats()
+    elif cmd == "find" and len(argv) > 2:
+        cmd_find(" ".join(argv[2:]))
+    else:
+        print(__doc__)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

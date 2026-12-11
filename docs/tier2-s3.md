@@ -1,6 +1,6 @@
 # Tier 2: S3 Glacier Deep Archive + index
 
-> **Infrastructure:** [`infra/`](../infra/README.md) creates the bucket, lifecycle rules, the append-only phone user and an optional budget alert (AWS CDK). The upload job is `termux/bin/tier2-sync`; the index is not built yet.
+> **Infrastructure:** [`infra/`](../infra/README.md) creates the bucket, lifecycle rules, the append-only phone user and an optional budget alert (AWS CDK). The upload job is `termux/bin/tier2-sync`, and the index is `termux/bin/vault-index`.
 
 Tier 1 keeps one copy, in one place, on one device. Tier 2 adds an **off-site, encrypted, append-only** copy
 that costs about **$1 per TB per month**.
@@ -26,20 +26,49 @@ that costs about **$1 per TB per month**.
 | Verify | `tier2-sync check`: name + size against the bucket listing (no retrieval) | Catches upload gaps. `rclone cryptcheck` can't be used on Deep Archive: it needs to read each object's header |
 | Restore drill | Quarterly: Bulk-restore 5 random files and open them | Proves both the passphrase and the procedure work |
 
-### The index
+### The index (`vault-index`)
 
-Deep Archive objects can't be read without a restore, so a separate small index is kept in **S3 Standard**
-(about $0.023/GB-mo, and only ~200 MB):
+Deep Archive objects can't be read without a restore, so `termux/bin/vault-index` keeps a browsable index on the
+phone and mirrors it, encrypted, to **S3 Standard** under `index/` (about $0.023/GB-mo; roughly 300 MB for
+17k files). Restore only what the index shows you need.
 
-- `index/catalog.sqlite`: one row per file with path, size, SHA-256, taken time, dimensions, camera,
-  duration, live-photo pair, GPS, album, S3 key, version id, upload time and storage class.
-- `index/thumbs/YYYY-MM.zip`: 320 px JPEG thumbnails and video poster frames, packed per month so there are
-  few objects.
-- Encrypted with the same crypt key, and versioned.
+| Piece | On the phone (`~/.local/share/pocket-vault/index/`) | In S3 (`vault-index:`) |
+|---|---|---|
+| Catalog | `catalog.sqlite`, table `files`, one row per file under `$BACKUP_ROOT` | `catalog.sqlite` (a `VACUUM INTO` snapshot) |
+| Thumbnails | `thumbs/YYYY-MM/<sha256[:16]>.jpg`, 320 px, content-addressed | `thumbs/YYYY-MM.zip`, one zip per month, so there are few objects |
 
-The **phone is the source of truth** for the index: it has the originals and does the uploads. The index is
-mirrored to S3 after every upload. Keeping it only on the phone would lose it exactly when you need it; keeping
-it only in S3 would mean every update is a read-modify-write over the network.
+Columns in `files`:
+
+- **Identity:** `path`, `source` (icloud-photos / google-photos / icloud-drive / icloud-data), `kind`
+  (image / raw / video / other), `size`, `mtime`, `sha256`, `dup_of`, `on_phone`.
+- **When and where:** `taken_at` (ISO 8601, with an offset when the camera recorded one), `taken_src` (exif /
+  quicktime / google / mtime), `gps_lat`, `gps_lon`, `gps_alt`.
+- **Camera:** `make`, `model`, `lens`, `iso`, `fnumber`, `exposure`, `focal_length`, `width`, `height`,
+  `orientation`, `duration`.
+- **Google Takeout:** `title`, `description`, `people`, `albums` (from the sidecars that gphotos-import recorded).
+- **Live Photos:** `content_id` and `live_pair`. The still and the video are paired by Apple's
+  ContentIdentifier, or for Google exports, which drop it, by name and a duration of 4 s or less.
+- **All metadata:** `exif_json`, the full `exiftool -json -G -n -a` output for the file.
+- **Archive:** `s3_key` (the encrypted object key), `s3_size`, `s3_uploaded`, `s3_seen`, filled in by
+  `vault-index s3` from a bucket *listing*, so it costs no retrieval.
+
+How it runs:
+
+- Thumbnails come from `vipsthumbnail` for JPEG/HEIC/PNG (auto-rotated), the camera's embedded JPEG for RAW
+  (`exiftool -b -JpgFromRaw`), and `ffmpeg` for a video poster frame at 1 s. A failure is recorded in `thumb_err`
+  and doesn't stop the run.
+- Runs are incremental: a file is re-read only if its size or mtime changed. A file that leaves the phone keeps its row with
+  `on_phone = 0`, because the archive still has it.
+- `tier2-sync` runs `vault-index run` (update, then s3, then mirror) after every successful upload. The first full
+  build of about 17k files takes around 2 hours on the phone.
+- The dashboard's **Browse all photos** page (`/gallery`) reads the catalog read-only. It shows a grid by month,
+  search, and a detail sheet with the full metadata. A dot shows whether each file is confirmed in the archive.
+- `vault-index` itself is stdlib Python. It calls `exiftool`, `vipsthumbnail` and `ffmpeg`
+  (`pkg install exiftool libvips ffmpeg`; `install.sh` does this).
+
+The **phone is the source of truth** for the index: it has the originals and does the uploads. Keeping the index only on the phone
+would lose it exactly when you need it. Keeping it only in S3 would turn every update into a read-modify-write over the
+network.
 
 ## IAM policy (phone user)
 

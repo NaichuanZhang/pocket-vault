@@ -175,6 +175,18 @@ function render(s){
     `Waiting for Google's export email. Open the download link <b>in Firefox on this phone</b>; the file lands in Downloads and is picked up automatically.`;
   j+=job("🟦","Google Photos (one-time move)",gTag,"Copies your Google Photos library to this phone from a Google Takeout export. Nothing is deleted from Google.",
     gNow+(gpF?`<div class="tech">On this phone: ${N(gpF.files)} files · ${B(gpF.bytes)}</div>`:""));
+  const ar=s.archive||{},ast=ar.state||{},ix=ar.index;
+  if(ar.configured){
+    const aTag=ar.running?tag("run","uploading now"):ast.status=="ok"?tag("ok","up to date"):ast.status=="failed"?tag("bad","problem"):ast.status=="skipped"?tag("warn","waiting for Wi-Fi"):tag("mut","not run yet");
+    const aNow=ar.running?`Uploading: <b>${N(ar.copied_this_run)}</b> files sent so far in this run. It continues where it stopped if interrupted.`:
+      ast.status=="ok"?`Last upload finished ${ago(ast.last_ok)}.`:ast.status=="failed"?`<span class="bad">${esc(ast.note||"failed")}</span>`:ast.status=="skipped"?"Only uploads on Wi-Fi; it'll try again in 2 hours.":"Starts after the nightly backup.";
+    const ixLine=ix&&!ix.error?`<div class="tech">Index: ${N(ix.media)} photos & videos · ${N(ix.thumbs)} thumbnails · ${N(ix.gps)} with location · ${N(ix.in_s3)} files confirmed in the archive${ar.index_running?" · <span class='run'>indexing now…</span>":""}${ix.mirrored_at?" · index copied to S3 "+ago(ix.mirrored_at):""}</div>
+      <div style="margin-top:8px"><a href="gallery"><button style="width:100%">🖼️ Browse all photos (no download needed)</button></a></div>`:
+      ar.index_running?`<div class="tech run">Building the photo index…</div>`:"";
+    j+=job("🗄️","Off-site archive (Amazon S3)",aTag,
+      "Encrypted copy of everything on this phone in Amazon S3 Deep Archive (~$0.06/month). Nothing is ever deleted there. Getting files back takes 12–48 h and costs a little, so browse with the index first.",
+      aNow+ixLine+(ar.recovery_sheet_present?`<div class="tech warn">⚠️ Save the two archive passwords from <code>~/.config/pocket-vault/tier2-recovery.txt</code> in your password manager, then delete that file.</div>`:""));
+  }
   const c=(r0&&r0.counts)||{}, d0=s.data.snapshots[0];
   const cnt=[c.contacts&&plural(c.contacts.count,"contact"),c.calendar&&plural(c.calendar.events,"calendar event"),c.reminders&&plural(Object.values(c.reminders).reduce((a,b)=>a+b,0),"reminder"),c.notes&&plural(c.notes.exported,"note")].filter(Boolean).join(" · ");
   j+=job("📇","Contacts, calendar, reminders & notes",d0?(c.notes&&c.notes.failed?tag("warn",c.notes.failed+" note failed"):tag("ok","saved")):tag("warn","none yet"),
@@ -270,7 +282,7 @@ async function loadChanges(){
 }
 async function loadLog(name){
   curLog=name;
-  const label={nightly:"Nightly backup",watchdog:"Background helper",drive:"iCloud Drive",photos:"Photos",gphotos:"Google Photos"};
+  const label={nightly:"Nightly backup",watchdog:"Background helper",drive:"iCloud Drive",photos:"Photos",gphotos:"Google Photos",archive:"S3 archive",index:"Photo index"};
   $("logtabs").innerHTML=Object.keys(label).map(n=>`<button class="${n==name?"on":""}" onclick="loadLog('${n}')">${label[n]}</button>`).join("");
   const t=await (await fetch("api/log?name="+name+"&n=200")).text();
   $("log").textContent=t||"(empty)"; $("log").scrollTop=1e9;

@@ -6,3 +6,8 @@ BACKUP_ROOT=/storage/emulated/0/Backup
 
 # Dashboard port (tailnet + loopback only; LAN clients get 403).
 BACKUP_DASH_PORT=8099
+
+# Tier 2 (S3 archive) upload cap, rclone --bwlimit syntax. Default: 2 MB/s from 08:00, 6 MB/s from 23:00.
+#TIER2_BWLIMIT="08:00,2M 23:00,6M"
+# Where vault-index keeps catalog.sqlite and thumbnails (default ~/.local/share/pocket-vault/index)
+#VAULT_INDEX_DIR="$HOME/.local/share/pocket-vault/index"

@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Photo index</title>
+<style>
+:root{--bg:#0f1115;--card:#171a21;--line:#262a33;--fg:#e9ebee;--mut:#9aa2ae;--ok:#3fb950;--warn:#e3b341;--acc:#a371f7}
+*{box-sizing:border-box;min-width:0}
+html,body{overflow-x:hidden}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC",sans-serif;-webkit-text-size-adjust:100%}
+header{position:sticky;top:0;z-index:2;background:#0f1115ee;backdrop-filter:blur(8px);padding:10px 12px;border-bottom:1px solid var(--line);display:grid;gap:8px}
+.bar{display:flex;gap:8px;align-items:center}
+.bar a{color:var(--mut);text-decoration:none;font-size:14px;white-space:nowrap}
+h1{font-size:17px;margin:0;flex:1}
+select,input{background:#1d212a;color:var(--fg);border:1px solid #333a46;border-radius:10px;padding:8px 10px;font:inherit;font-size:14px;width:100%}
+.ctl{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.sub{font-size:12px;color:var(--mut)}
+main{padding:8px 8px 40px;max-width:900px;margin:0 auto}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:4px}
+.t{position:relative;aspect-ratio:1;background:#1d212a;border-radius:6px;overflow:hidden;border:0;padding:0;cursor:pointer}
+.t img{width:100%;height:100%;object-fit:cover;display:block}
+.t .b{position:absolute;left:4px;bottom:4px;font-size:11px;font-weight:700;background:#000a;color:#fff;border-radius:6px;padding:0 5px}
+.t .s{position:absolute;right:4px;top:4px;width:8px;height:8px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 2px #0008}
+.t .s.no{background:var(--warn)}
+.t .x{display:flex;align-items:center;justify-content:center;height:100%;font-size:12px;color:var(--mut);padding:4px;text-align:center;overflow-wrap:anywhere}
+.day{font-size:12px;color:var(--mut);margin:12px 2px 6px;font-weight:700}
+.sheet{position:fixed;inset:0;background:#000b;display:none;z-index:5}
+.sheet.on{display:block}
+.panel{position:absolute;left:0;right:0;bottom:0;max-height:92vh;overflow:auto;background:var(--card);border-radius:16px 16px 0 0;padding:14px 14px 28px;border-top:1px solid var(--line)}
+.panel img{width:100%;max-height:44vh;object-fit:contain;background:#000;border-radius:10px}
+.row{display:flex;justify-content:space-between;gap:12px;padding:7px 0;border-top:1px solid var(--line);font-size:14px}
+.row .k{color:var(--mut);flex:none}
+.row .v{text-align:right;overflow-wrap:anywhere}
+button{background:#232833;color:var(--fg);border:1px solid #333a46;border-radius:10px;padding:8px 12px;font:inherit;font-size:13px;cursor:pointer}
+.close{float:right}
+pre{background:#0b0d11;border:1px solid var(--line);border-radius:10px;padding:10px;max-height:50vh;overflow:auto;font:11px/1.45 ui-monospace,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+a.geo{color:var(--acc)}
+.legend{display:flex;gap:12px;flex-wrap:wrap}
+.legend i{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:4px;vertical-align:0}
+</style>
+</head>
+<body>
+<header>
+  <div class="bar"><a href="./">‹ Status</a><h1>🖼️ Photo index</h1></div>
+  <div class="ctl"><select id="month" onchange="loadMonth(this.value)"></select><input id="q" type="search" placeholder="Search: camera, place name, title…" oninput="search(this.value)"></div>
+  <div class="sub legend" id="info"><span><i style="background:var(--ok)"></i>in S3 archive</span><span><i style="background:var(--warn)"></i>not uploaded yet</span><span>▶ video · ◎ live photo</span></div>
+</header>
+<main id="main"><div class="sub">Loading…</div></main>
+<div class="sheet" id="sheet" onclick="if(event.target===this)closeSheet()"><div class="panel" id="panel"></div></div>
+<script>
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const MON=["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+const mName=m=>MON[+m.slice(5,7)-1]+" "+m.slice(0,4);
+const B=b=>b==null?"–":b<1e6?(b/1e3).toFixed(0)+" KB":b<1e9?(b/1e6).toFixed(1)+" MB":(b/1e9).toFixed(2)+" GB";
+const dur=s=>s==null?"":s<60?Math.round(s)+"s":Math.floor(s/60)+":"+String(Math.round(s%60)).padStart(2,"0");
+let items=[],timer=null;
+async function api(p){const r=await fetch(p);return r.json()}
+function tile(it,i){
+  const name=it.path.split("/").pop();
+  const badge=it.kind=="video"?`<span class="b">▶ ${dur(it.duration)}</span>`:it.live_pair?`<span class="b">◎</span>`:"";
+  return `<button class="t" onclick="openItem(${i})">${it.thumb?`<img loading="lazy" src="thumb/${esc(it.thumb)}" alt="">`:`<div class="x">${esc(name)}</div>`}${badge}<span class="s ${it.s3_key?"":"no"}"></span></button>`}
+function render(list,grouped){
+  items=list;
+  if(!list.length){$("main").innerHTML=`<div class="sub">Nothing here.</div>`;return}
+  if(!grouped){$("main").innerHTML=`<div class="sub">${list.length} results</div><div class="grid">${list.map(tile).join("")}</div>`;return}
+  let h="",day=null,buf="";
+  list.forEach((it,i)=>{const d=(it.taken_at||"").slice(0,10);if(d!==day){if(buf)h+=`<div class="grid">${buf}</div>`;buf="";day=d;
+    h+=`<div class="day">${new Date(d+"T12:00:00").toLocaleDateString(undefined,{weekday:"short",day:"numeric",month:"short",year:"numeric"})}</div>`}buf+=tile(it,i)});
+  h+=`<div class="grid">${buf}</div>`;$("main").innerHTML=h}
+async function loadMonth(m){$("q").value="";localStorage.gm=m;render(await api("api/index/month?m="+m),true);scrollTo(0,0)}
+function search(t){clearTimeout(timer);timer=setTimeout(async()=>{if(t.trim().length<2)return loadMonth($("month").value);render(await api("api/index/search?q="+encodeURIComponent(t.trim())),false)},300)}
+function row(k,v){return v==null||v===""?"":`<div class="row"><span class="k">${k}</span><span class="v">${v}</span></div>`}
+async function openItem(i){
+  const it=await api("api/index/item?path="+encodeURIComponent(items[i].path));
+  if(it.error){alert(it.error);return}
+  const t=it.taken_at?new Date(it.taken_at).toLocaleString(undefined,{dateStyle:"full",timeStyle:"short"}):"";
+  const cam=[it.make,it.model].filter(Boolean).join(" ").replace(/^(\w+) \1/i,"$1");
+  const exp=[it.fnumber&&"ƒ/"+it.fnumber,it.exposure&&(it.exposure<1?"1/"+Math.round(1/it.exposure):it.exposure)+"s",it.iso&&"ISO "+Math.round(it.iso),it.focal_length&&Math.round(it.focal_length)+" mm"].filter(Boolean).join(" · ");
+  const geo=it.gps_lat!=null?`<a class="geo" href="geo:${it.gps_lat},${it.gps_lon}?q=${it.gps_lat},${it.gps_lon}">${it.gps_lat.toFixed(5)}, ${it.gps_lon.toFixed(5)}</a>${it.gps_alt!=null?" · "+Math.round(it.gps_alt)+" m":""}`:null;
+  let people=null,albums=null;try{people=JSON.parse(it.people||"null")}catch(e){}try{albums=JSON.parse(it.albums||"null")}catch(e){}
+  const src={"icloud-photos":"iCloud Photos","google-photos":"Google Photos","icloud-drive":"iCloud Drive","icloud-data":"iCloud data"}[it.source]||it.source;
+  $("panel").innerHTML=`<button class="close" onclick="closeSheet()">Close</button><div style="clear:both;height:8px"></div>
+    ${it.thumb?`<img src="thumb/${esc(it.thumb)}" alt="">`:""}
+    <div class="sub" style="margin:8px 0">Preview only (320 px). The full-size file is on this phone at <code>${esc(it.path)}</code>.</div>
+    ${row("Taken",esc(t)+(it.taken_src&&it.taken_src!="exif"?` <span class="sub">(${esc({quicktime:"video header",google:"Google",mtime:"file date"}[it.taken_src]||it.taken_src)})</span>`:""))}
+    ${row("Title",it.title&&it.title!=it.path.split("/").pop()?esc(it.title):"")}${row("Description",esc(it.description))}
+    ${row("Camera",esc(cam))}${row("Lens",esc(it.lens))}${row("Exposure",esc(exp))}
+    ${row("Size",it.width?`${it.width} × ${it.height} · ${B(it.size)}`:B(it.size))}${row("Length",it.duration?dur(it.duration):"")}
+    ${row("Location",geo)}${row("People",people&&people.length?esc(people.map(p=>p.name||p).join(", ")):"")}${row("Albums",albums&&albums.length?esc(albums.join(", ")):"")}
+    ${row("Live photo",it.live_pair?"paired with "+esc(it.live_pair.split("/").pop()):"")}
+    ${row("From",esc(src))}${row("Duplicate of",it.dup_of?esc(it.dup_of):"")}
+    ${row("S3 archive",it.s3_key?`<span style="color:var(--ok)">✓ archived</span> <span class="sub">${esc((it.s3_uploaded||"").slice(0,10))}</span>`:`<span style="color:var(--warn)">not uploaded yet</span>`)}
+    ${row("SHA-256",`<span class="sub">${esc((it.sha256||"").slice(0,16))}…</span>`)}
+    <details style="margin-top:10px"><summary class="sub">All metadata (${Object.keys(it.exif||{}).length} fields)</summary>
+    <pre>${esc(Object.entries(it.exif||{}).map(([k,v])=>k+": "+(typeof v=="object"?JSON.stringify(v):v)).join("\n"))}</pre></details>`;
+  $("sheet").classList.add("on")}
+function closeSheet(){$("sheet").classList.remove("on")}
+document.addEventListener("keydown",e=>{if(e.key=="Escape")closeSheet()});
+(async()=>{
+  const ms=await api("api/index/months");
+  if(ms.error||!ms.length){$("main").innerHTML=`<div class="sub">The photo index hasn't been built yet. It runs after each upload to the archive (<code>vault-index update</code>).</div>`;return}
+  const total=ms.reduce((a,m)=>a+m.n,0);
+  $("month").innerHTML=ms.map(m=>`<option value="${m.m}">${mName(m.m)} · ${m.n}</option>`).join("");
+  $("info").insertAdjacentHTML("afterbegin",`<span>${total.toLocaleString()} photos & videos</span>`);
+  const pick=ms.find(m=>m.m==localStorage.gm)?localStorage.gm:ms[0].m;$("month").value=pick;loadMonth(pick)})();
+</script>
+</body>
+</html>
