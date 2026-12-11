@@ -13,7 +13,7 @@ This directory creates everything tier 2 ([../docs/tier2-s3.md](../docs/tier2-s3
 The stack does **not** create an access key: CloudFormation would keep the secret in the stack. You create the
 phone's key yourself in the IAM console after deploying.
 
-There is no `cdk bootstrap` step. The app uses `CliCredentialsStackSynthesizer`, and the template is only about
+There is no `cdk bootstrap` step. The app uses `LegacyStackSynthesizer`, which deploys with your own CLI credentials, and the template is only about
 5 KB, so it is sent inline. Nothing besides this stack (no `CDKToolkit` stack, staging bucket or roles) is
 created in your account.
 
@@ -35,7 +35,7 @@ aws logout --profile vault-admin              # don't leave admin credentials ly
 ```
 
 Settings can also be passed on the command line, e.g. `-c bucketName=YOUR-BUCKET -c objectLockDays=365`.
-Defaults are in `cdk.json`:
+Defaults are in `bin/app.ts`. A `-c` flag beats `cdk.local.json`, which beats the default:
 
 | Context key | Default | Notes |
 |---|---|---|

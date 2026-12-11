@@ -17,7 +17,7 @@ function synth(over: Partial<VaultSettings> = {}): Template {
   const stack = new VaultStack(app, "T", {
     settings: { ...base, ...over },
     env: { account: "111111111111", region: "us-west-2" },
-    synthesizer: new cdk.CliCredentialsStackSynthesizer(),
+    synthesizer: new cdk.LegacyStackSynthesizer(),
   });
   return Template.fromStack(stack);
 }
