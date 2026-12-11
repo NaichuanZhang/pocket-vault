@@ -34,7 +34,7 @@ phone and mirrors it, encrypted, to **S3 Standard** under `index/` (about $0.023
 
 | Piece | On the phone (`~/.local/share/pocket-vault/index/`) | In S3 (`vault-index:`) |
 |---|---|---|
-| Catalog | `catalog.sqlite`, table `files`, one row per file under `$BACKUP_ROOT` | `catalog.sqlite` (a `VACUUM INTO` snapshot) |
+| Catalog | `catalog.sqlite`, table `files`, one row per file under `$BACKUP_ROOT` | `catalog.sqlite.gz` (a gzipped `VACUUM INTO` snapshot, ~10 MB for 17k files) |
 | Thumbnails | `thumbs/YYYY-MM/<sha256[:16]>.jpg`, 320 px, content-addressed | `thumbs/YYYY-MM.zip`, one zip per month, so there are few objects |
 
 Columns in `files`:

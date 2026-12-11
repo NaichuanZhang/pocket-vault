@@ -165,6 +165,26 @@ class VaultIndex(unittest.TestCase):
         cols = {r[1] for r in sqlite3.connect(self.idx / "catalog.sqlite").execute("PRAGMA table_info(files)")}
         self.assertTrue({"on_phone", "exif_json", "live_pair", "s3_key"} <= cols)
 
+    def test_mirror_packs_gzipped_catalog_and_month_zips(self):
+        import gzip, types, zipfile
+        self.vi.cmd_update()
+        calls = []
+        real = self.vi.subprocess.run
+        self.vi.subprocess.run = lambda cmd, **k: calls.append(cmd) or types.SimpleNamespace(returncode=0, stderr="", stdout="")
+        try:
+            self.vi.cmd_mirror()
+        finally:
+            self.vi.subprocess.run = real
+        pack = self.idx / "pack"
+        self.assertEqual(sorted(p.name for p in pack.iterdir()), ["catalog.sqlite.gz", "thumbs"])
+        (self.idx / "restored.sqlite").write_bytes(gzip.open(pack / "catalog.sqlite.gz").read())
+        n = sqlite3.connect(self.idx / "restored.sqlite").execute("SELECT COUNT(*) FROM files").fetchone()[0]
+        self.assertEqual(n, len(self.rows()))
+        with zipfile.ZipFile(pack / "thumbs" / "2023-11.zip") as zf:
+            self.assertTrue(all(x.endswith(".jpg") for x in zf.namelist()) and zf.namelist())
+        self.assertEqual(calls[0][:4], ["rclone", "--config", self.vi.RCLONE_CONF, "copy"])
+        self.assertIn("vault-index:", calls[0])
+
     def test_exif_time_parsing(self):
         p = self.vi.parse_exif_time
         self.assertEqual(p("2021:06:09 14:41:33", "-07:00"), "2021-06-09T14:41:33-07:00")
