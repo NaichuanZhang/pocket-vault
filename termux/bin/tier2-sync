@@ -41,7 +41,12 @@ tmp = p + ".tmp"; json.dump(s, open(tmp, "w"), indent=1); os.replace(tmp, p)
 PY
 }
 
-on_wifi() { termux-wifi-connectioninfo 2>/dev/null | grep -q '"supplicant_state": "COMPLETED"'; }
+# Wi-Fi check. Termux:API calls can hang on some phones, so it is time-limited, with the self-adb loopback
+# as a fallback. If neither can tell, we assume we're not on Wi-Fi and don't spend mobile data.
+on_wifi() {
+  timeout 15 termux-wifi-connectioninfo 2>/dev/null | grep -q '"supplicant_state": "COMPLETED"' && return 0
+  timeout 20 adb -s 127.0.0.1:5555 shell dumpsys wifi 2>/dev/null | grep -qm1 'Supplicant state: COMPLETED'
+}
 
 run() {
   exec 9>"$LOCK"; flock -n 9 || { echo "already running"; exit 0; }
