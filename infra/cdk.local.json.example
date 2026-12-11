@@ -1,0 +1,5 @@
+{
+  "bucketName": "YOUR-BUCKET",
+  "alertEmail": "you@example.com",
+  "region": "us-west-2"
+}

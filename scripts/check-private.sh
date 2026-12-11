@@ -22,7 +22,7 @@ check() {  # check LABEL REGEX [grep-flags]
 # Tailscale/CGNAT host addresses (the 100.64.0.0/10 range literal itself is fine)
 SKIP='100\.64\.0\.0/10' check "tailnet / CGNAT host IP"   '\b100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3}\b' 
 check "private LAN IP"            '\b(192\.168|10\.[0-9]{1,3})\.[0-9]{1,3}\.[0-9]{1,3}\b'
-check "email address"             '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.(com|net|org|io|me|cn|dev|edu)\b'
+SKIP='@example\.(com|net|org)\b' check "email address"             '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.(com|net|org|io|me|cn|dev|edu)\b'
 check "Termux app user (u0_aNN)"  '\bu0_a[0-9]+\b'
 check "*.ts.net tailnet name"     '[a-z0-9-]+\.ts\.net\b' -i
 check "SSH public/private key"    '(ssh-(ed25519|rsa) AAAA|BEGIN [A-Z ]*PRIVATE KEY)'

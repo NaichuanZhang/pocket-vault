@@ -1,0 +1,11 @@
+{
+  "app": "npx tsx bin/app.ts",
+  "watch": { "include": ["bin/**", "lib/**"] },
+  "context": {
+    "region": "us-west-2",
+    "monthlyBudgetUsd": 2,
+    "dataNoncurrentDays": 365,
+    "indexNoncurrentDays": 90,
+    "objectLockDays": 0
+  }
+}

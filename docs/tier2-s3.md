@@ -1,4 +1,6 @@
-# Tier 2: S3 Glacier Deep Archive + index (design, not built yet)
+# Tier 2: S3 Glacier Deep Archive + index
+
+> **Infrastructure:** [`infra/`](../infra/README.md) creates the bucket, lifecycle rules, the append-only phone user and an optional budget alert (AWS CDK). The phone-side upload job and index are not built yet.
 
 Tier 1 keeps one copy, in one place, on one device. Tier 2 adds an **off-site, encrypted, append-only** copy
 that costs about **$1 per TB per month**.
@@ -39,7 +41,9 @@ The **phone is the source of truth** for the index: it has the originals and doe
 mirrored to S3 after every upload. Keeping it only on the phone would lose it exactly when you need it; keeping
 it only in S3 would mean every update is a read-modify-write over the network.
 
-## Example IAM policy (phone user)
+## IAM policy (phone user)
+
+`infra/lib/vault-stack.ts` is the source of truth. It also explicitly denies every delete and bucket-configuration action, both on the user and in the bucket policy. In short:
 
 ```json
 {
@@ -63,6 +67,7 @@ type = s3
 provider = AWS
 region = us-west-2
 storage_class = DEEP_ARCHIVE
+no_check_bucket = true   # the phone user may not create buckets
 # access_key_id / secret_access_key: phone IAM user
 
 [vault]
@@ -106,5 +111,4 @@ rclone copy vault:iCloud-Photos/2024/05 ./restore/
 
 ## Open questions before building
 
-- Region and bucket name; CloudFormation template vs manual setup.
 - Whether to add a USB SSD as a second *local* copy, so a dead phone doesn't mean a paid 48 h restore.

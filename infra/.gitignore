@@ -1,0 +1,8 @@
+node_modules/
+cdk.out/
+# cdk writes account ids and lookups here; keep it local
+cdk.context.json
+# your own settings (bucket name, alert email)
+cdk.local.json
+*.js
+*.d.ts

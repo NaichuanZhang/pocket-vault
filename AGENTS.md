@@ -15,6 +15,7 @@ cancel iCloud+ / Google One. Start with [docs/architecture.md](docs/architecture
 | `termux/boot/start-server` | Termux:Boot entry |
 | `dashboard/` | `backup-dash` (Python stdlib server, retry engine) and its single-file UI |
 | `android/` | WebView app, built on the phone with `build.sh` |
+| `infra/` | AWS CDK app for tier 2 (bucket, lifecycle, append-only phone user, budget). Has its own `npm` project |
 | `docs/` | Architecture, setup, operations, cost, tier-2 design |
 | `scripts/check-private.sh` | Personal-data and secret scanner. **Must pass before every commit** |
 
@@ -30,12 +31,14 @@ none of the following:
   `100.x.y.z`, LAN `192.168.x.y` / `10.x.y.z`. The literal range `100.64.0.0/10` is fine.
 - Android app user ids (`u0_aNN`), absolute home paths with a real username, and real Takeout or zip
   filenames with account-specific ids.
+- AWS account ids, ARNs with a real account id, real bucket names, and `infra/cdk.local.json` /
+  `infra/cdk.context.json` (both gitignored; they hold your bucket name, email and account lookups).
 - Secrets of any kind: SSH keys, `rclone.conf`, icloudpd cookies, pyicloud sessions, AWS keys, keystores and
   their passwords, 2FA codes.
 - Real file names or contents from someone's library, real log excerpts with names in them, mail contents.
 - Screenshots that show any of the above. Screenshots must carry no EXIF data.
 
-Use placeholders instead: `phone` (the SSH host alias), `<phone tailnet IP>`, `<you>`, `YOUR-BUCKET`,
+Use placeholders instead: `phone` (the SSH host alias), `<phone tailnet IP>`, `<you>`, `YOUR-BUCKET`, `you@example.com` (example.com/net/org addresses are skipped by the scanner),
 `/storage/emulated/0/Backup` (the generic default), and `$BACKUP_ROOT`.
 
 **Allowed:** aggregate library numbers in screenshots (file counts, GB), the phone *model* a setup was tested on,
@@ -47,6 +50,7 @@ generic prices.
 git config core.hooksPath .githooks      # once per clone: runs the scanner on every commit
 scripts/check-private.sh --all           # whole tree
 python3 -m unittest discover tests -v    # tests (no phone needed)
+(cd infra && npm ci && npm run typecheck && npm test)   # only if infra/ changed
 bash -n termux/bin/* 2>/dev/null; python3 -m py_compile termux/bin/icloud_export.py
 ```
 
@@ -65,7 +69,11 @@ These are product guarantees. A change that weakens any of them needs an explici
   icloudpd `--delete-after-download` / `--keep-icloud-recent-days` in any default path.
 - `gphotos-import` only **adds** files under `Google-Photos/`, never deletes or moves the source zips, and never
   touches `iCloud-Photos/`.
-- Tier 2 uploads with `rclone copy`, and the phone's IAM identity has **no** `DeleteObject`.
+- Tier 2 uploads with `rclone copy`, and the phone's IAM identity has **no** `DeleteObject`. In `infra/`, the
+  phone user is never granted a delete, lifecycle, versioning, policy, ACL or Object Lock action, and those
+  actions stay explicitly denied in both the user policy and the bucket policy. The bucket keeps
+  `RemovalPolicy.RETAIN`, the stack never creates access keys or secrets, and `infra/test/` asserts all of this.
+  Admin credentials used for `cdk deploy` never go on the phone.
 - `backup-dash` only reads logs and file metadata. It never opens cookie files or `rclone.conf`, and only writes
   under `~/.backup-dash/`.
 - The dashboard serves only loopback and Tailscale clients. State-changing endpoints stay `POST` and require the

@@ -11,7 +11,7 @@ plain English, what ran, what failed and what changed, and it retries failed nig
 <p align="center"><img src="docs/img/dashboard.png" width="300" alt="Backup Status app on the phone"></p>
 
 > **Status:** tier 1 (iCloud → phone, Google Takeout → phone, dashboard, retries, Android app) runs daily on a
-> HarmonyOS 4.2 / Android 12 phone. Tier 2 (phone → S3) is a [design](docs/tier2-s3.md) only.
+> HarmonyOS 4.2 / Android 12 phone. Tier 2 (phone → S3): the AWS side is [code](infra/README.md) (CDK); the phone-side upload job is a [design](docs/tier2-s3.md).
 
 ## Why
 
@@ -93,7 +93,8 @@ Then open `http://127.0.0.1:8099/` on the phone, or build the [Backup Status app
 - [Setup](docs/setup.md): phone prep (keeping it alive on aggressive OEM ROMs), Termux, sign-ins
 - [Operations](docs/operations.md): sign-in renewals, retries, the dashboard, restoring files
 - [Google Photos → phone](docs/google-takeout.md): the Takeout route, and why the API can't do it
-- [Tier 2: S3 Deep Archive + index](docs/tier2-s3.md): design, IAM policy, costs (not built yet)
+- [Tier 2: S3 Deep Archive + index](docs/tier2-s3.md): design, IAM policy, costs
+- [infra/](infra/README.md): AWS CDK app for the tier-2 bucket and the append-only phone user
 - [Cutting the subscriptions](docs/cost.md#the-plan-to-cut-subscriptions): phased plan, prices
 - [Security](SECURITY.md): what secrets live on the phone and how they're protected
 
