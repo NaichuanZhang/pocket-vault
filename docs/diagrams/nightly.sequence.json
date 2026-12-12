@@ -21,7 +21,7 @@
   ],
   "messages": [
     { "id": "m1", "from": "wd", "to": "night", "y": 160, "label": "hour 03, once a day", "variant": "emphasis" },
-    { "id": "m2", "from": "night", "to": "pd", "y": 215, "label": "--until-found 50", "variant": "default" },
+    { "id": "m2", "from": "night", "to": "pd", "y": 215, "label": "full listing, skip existing", "variant": "default" },
     { "id": "m3", "from": "pd", "to": "ic", "y": 240, "label": "list + download new", "variant": "security" },
     { "id": "m4", "from": "pd", "to": "bk", "y": 268, "label": "iCloud-Photos/YYYY/MM", "variant": "default" },
     { "id": "m5", "from": "pd", "to": "night", "y": 292, "label": "photos ok | FAILED", "variant": "return" },

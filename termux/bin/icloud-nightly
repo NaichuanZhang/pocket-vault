@@ -5,8 +5,10 @@ N=$STATE/logs/nightly.log; TODAY=$(date +%F)
 exec >> "$N" 2>&1
 echo "=== $(date '+%F %T') nightly start"
 termux-wake-lock
-# 1. Photos (new items only; icloudpd skips existing files)
-run_icloudpd --folder-structure '{:%Y/%m}' --no-progress-bar --log-level info --until-found 50 \
+# 1. Photos: full library listing every night; icloudpd skips files that already exist (name + size).
+#    No --until-found: items that reach iCloud late (e.g. a backlog uploaded once iCloud storage frees up)
+#    are sorted among older ones and would be missed by a stop-after-N-known-items shortcut.
+run_icloudpd --folder-structure '{:%Y/%m}' --no-progress-bar --log-level info \
   && echo "photos ok" || echo "photos FAILED rc=$?"
 # 2. iCloud Drive (copy; changed files' old versions go to the archive dir)
 "$HOME/bin/drive-sync" once && echo "drive ok" || echo "drive FAILED rc=$?"
