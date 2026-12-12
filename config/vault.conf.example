@@ -18,3 +18,8 @@ BACKUP_DASH_PORT=8099
 #VAULT_INDEX_DIR="$HOME/.local/share/pocket-vault/index"
 # Parallel workers for vault-index (hashing, metadata, thumbnails). Default: CPU cores minus 2, at most 5.
 #VAULT_INDEX_JOBS=5
+
+# Delete photos from iCloud once they are on the phone AND in the S3 archive (icloud-prune, run after each
+# successful tier2 upload). Unset = off. A number keeps that many recent days in iCloud (0 = keep nothing).
+# Deleting from iCloud also deletes from the iPhone; deleted items stay in Recently Deleted for 30 days.
+#ICLOUD_PRUNE_KEEP_DAYS=7

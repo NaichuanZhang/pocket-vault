@@ -67,6 +67,9 @@ These are product guarantees. A change that weakens any of them needs an explici
 
 - **Copy only towards the phone.** Nothing deletes or modifies data in iCloud or Google. No `rclone sync`, and no
   icloudpd `--delete-after-download` / `--keep-icloud-recent-days` in any default path.
+  The one opt-in exception is `icloud-prune`: off unless `ICLOUD_PRUNE_KEEP_DAYS` is set, it runs only after a
+  successful tier-2 upload and only when every file under `iCloud-Photos/` is confirmed in the archive. Keep
+  those gates; never make it the default.
 - `gphotos-import` only **adds** files under `Google-Photos/`, never deletes or moves the source zips, and never
   touches `iCloud-Photos/`.
 - Tier 2 uploads with `rclone copy`, and the phone's IAM identity has **no** `DeleteObject`. In `infra/`, neither

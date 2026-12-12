@@ -76,6 +76,13 @@ run() {
   fi
   echo "=== $(date '+%F %T') tier2 end rc=$rc" >> "$LOG"
   termux-wake-unlock 2>/dev/null
+  # Daily order: download (icloud-nightly) -> upload (this) -> delete from iCloud (icloud-prune, off unless
+  # ICLOUD_PRUNE_KEEP_DAYS is set; it re-checks that everything is in the archive first). Started after our
+  # lock is released, because it may start another upload for photos that arrived meanwhile.
+  if [ $rc = 0 ] && [ -x "$HOME/bin/icloud-prune" ]; then
+    exec 9>&-
+    nohup "$HOME/bin/icloud-prune" run </dev/null >/dev/null 2>&1 &
+  fi
   return $rc
 }
 

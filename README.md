@@ -45,8 +45,9 @@ More diagrams (nightly sequence, retry state machine, Takeout import, tier 2, fi
 
 ## Safety rules the code follows
 
-- **Copy only.** Nothing is ever deleted or changed in iCloud or Google. Every cloud deletion is a manual step
-  you do yourself, after the phone copy (and ideally tier 2) has been verified.
+- **Copy only, by default.** Nothing is deleted or changed in iCloud or Google unless you opt in. The one opt-in is
+  `icloud-prune` (`ICLOUD_PRUNE_KEEP_DAYS` in `vault.conf`): after each successful S3 upload it deletes iCloud
+  photos older than N days, but only if every file under `iCloud-Photos/` is confirmed in the archive that night.
 - iCloud Drive files that change are kept: the old version moves to `iCloud-Drive-archive/<date>/`.
 - The Takeout importer only *adds* files, never deletes the zip, and skips files that are byte-identical
   (SHA-256) to ones already in `iCloud-Photos/`.

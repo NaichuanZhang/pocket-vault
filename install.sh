@@ -18,7 +18,7 @@ done
 put dashboard/backup-dash "$HOME/bin/backup-dash" 755
 put dashboard/backup-dash.html "$HOME/bin/backup-dash.html" 600
 put dashboard/backup-dash-gallery.html "$HOME/bin/backup-dash-gallery.html" 600
-chmod 755 "$HOME/bin/gphotos-import" "$HOME/bin/vault-index" "$HOME/bin/tier2-sync" 2>/dev/null || true
+chmod 755 "$HOME/bin/gphotos-import" "$HOME/bin/vault-index" "$HOME/bin/tier2-sync" "$HOME/bin/icloud-prune" 2>/dev/null || true
 for s in watchdog backup-dash; do
   put termux/service/$s/run "$SV/$s/run" 755
   put termux/service/$s/log/run "$SV/$s/log/run" 755
@@ -31,6 +31,6 @@ fi
 [ "$CHECK" = --check ] && exit 0
 # photo index tools (vault-index): metadata, thumbnails, video poster frames
 for t in exiftool vipsthumbnail ffmpeg; do command -v $t >/dev/null || { echo "installing exiftool libvips ffmpeg"; apt-get install -y --no-upgrade exiftool libvips ffmpeg; break; }; done
-for b in backup-dash gphotos-import vault-index tier2-sync; do ln -sf "$HOME/bin/$b" "$PREFIX/bin/$b"; done
+for b in backup-dash gphotos-import vault-index tier2-sync icloud-prune; do ln -sf "$HOME/bin/$b" "$PREFIX/bin/$b"; done
 sv restart "$SV/backup-dash" 2>/dev/null || true
 echo "done. Dashboard: http://127.0.0.1:${BACKUP_DASH_PORT:-8099}/  (next: see docs/setup.md, step 5 sign-ins)"

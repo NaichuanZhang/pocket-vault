@@ -8,7 +8,7 @@ jobs:
       - name: Personal-data / secret scan
         run: scripts/check-private.sh --all
       - name: Shell syntax
-        run: for f in termux/bin/*.sh termux/bin/{icloud-login,icloud-nightly,icloud-sync,drive-login,drive-sync,albums-check,tier2-sync} termux/service/*/run install.sh android/build.sh; do bash -n "$f"; done
+        run: for f in termux/bin/*.sh termux/bin/{icloud-login,icloud-nightly,icloud-sync,drive-login,drive-sync,albums-check,tier2-sync,icloud-prune} termux/service/*/run install.sh android/build.sh; do bash -n "$f"; done
       - name: Python syntax + tests
         run: |
           python3 -m py_compile termux/bin/icloud_export.py

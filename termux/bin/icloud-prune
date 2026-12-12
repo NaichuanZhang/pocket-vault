@@ -1,0 +1,103 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# icloud-prune: free iCloud Photos storage once the photos are safe on the phone AND in the S3 archive.
+#
+#   icloud-prune run      gates, then delete iCloud photos older than ICLOUD_PRUNE_KEEP_DAYS
+#   icloud-prune dry-run  gates, then list what would be deleted (no changes)
+#   icloud-prune status   one-line state
+#
+# Off unless ICLOUD_PRUNE_KEEP_DAYS is set in ~/.config/pocket-vault/vault.conf (0 = keep nothing).
+# Called by tier2-sync after a successful upload, so the daily order is:
+#   icloud-nightly (download) -> tier2-sync (upload to S3) -> icloud-prune (delete from iCloud)
+#
+# Gates, all required, otherwise it skips and the next night tries again:
+#   1. tier2-sync's last run succeeded today;
+#   2. every file under $BACKUP_ROOT/iCloud-Photos is in the archive (rclone check, name + size, listing only);
+#   3. no other icloudpd run is going.
+# Deletion is icloudpd --keep-icloud-recent-days, which only deletes assets that exist locally. Deleted items go
+# to iCloud's "Recently Deleted" (30 days). Anything icloudpd downloads during this run (it arrived in iCloud
+# after the nightly) is not in S3 yet, so a follow-up tier2-sync is started for it.
+# Deleting from iCloud also deletes from every device using iCloud Photos (the iPhone).
+set -uo pipefail
+CONF_DIR="$HOME/.config/pocket-vault"
+[ -f "$CONF_DIR/vault.conf" ] && . "$CONF_DIR/vault.conf"
+ROOT="${BACKUP_ROOT:-/storage/emulated/0/Backup}"
+KEEP="${ICLOUD_PRUNE_KEEP_DAYS:-}"
+if [ "${TIER2_ENCRYPT:-1}" = 0 ]; then REMOTE="vault-plain:"; else REMOTE="vault:"; fi
+ST="$HOME/.backup-dash/icloud-prune"; mkdir -p "$ST"
+LOG="$ST/prune.log"; STATE="$ST/state.json"; LOCK="$ST/lock"
+T2STATE="$HOME/.backup-dash/tier2/state.json"
+
+state() {  # state <status> <note> [deleted] [downloaded]
+  python3 - "$STATE" "$1" "$2" "${3:-}" "${4:-}" <<'PY'
+import json, sys, time, os
+p, status, note, deleted, downloaded = sys.argv[1:6]
+try: s = json.load(open(p))
+except Exception: s = {}
+now = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+s.update(status=status, note=note, at=now)
+if deleted != "": s["deleted"] = int(deleted)
+if downloaded != "": s["downloaded"] = int(downloaded)
+if status == "ok": s["last_ok"] = now
+tmp = p + ".tmp"; json.dump(s, open(tmp, "w"), indent=1); os.replace(tmp, p)
+PY
+}
+
+skip() { state skipped "$1"; echo "$(date '+%F %T') skipped: $1" >> "$LOG"; echo "skipped: $1"; exit 0; }
+
+gates() {
+  [ -n "$KEEP" ] || skip "off (set ICLOUD_PRUNE_KEEP_DAYS in vault.conf)"
+  [[ "$KEEP" =~ ^[0-9]+$ ]] || skip "ICLOUD_PRUNE_KEEP_DAYS must be a whole number of days"
+  python3 - "$T2STATE" <<'PY' || skip "tier2 upload has not succeeded today"
+import json, sys, time
+s = json.load(open(sys.argv[1]))
+sys.exit(0 if s.get("status") == "ok" and s.get("last_ok", "").startswith(time.strftime("%Y-%m-%d")) else 1)
+PY
+  pgrep -f "icloudpd --username" >/dev/null && skip "another icloudpd run is going"
+  local out; out=$(rclone --config "$CONF_DIR/tier2.conf" check "$ROOT/iCloud-Photos" "${REMOTE}iCloud-Photos" \
+      --one-way --size-only --fast-list --exclude '.trashed-*' --exclude '.pending-*' 2>&1)
+  local rc=$?
+  echo "$out" | grep -E "differences found|matching files|missing on" | tail -3 >> "$LOG"
+  [ $rc = 0 ] || skip "not every iCloud photo is in the archive yet (rclone check rc=$rc)"
+}
+
+run() {
+  local mode="$1"
+  exec 9>"$LOCK"; flock -n 9 || { echo "already running"; exit 0; }
+  echo "=== $(date '+%F %T') icloud-prune $mode (keep ${KEEP:-off} days)" >> "$LOG"
+  gates
+  . "$HOME/bin/icloud-common.sh"
+  termux-wake-lock 2>/dev/null
+  state running "$mode"
+  local out="$ST/last-$mode.log" extra=()
+  [ "$mode" = dry-run ] && extra=(--dry-run)
+  run_icloudpd --folder-structure '{:%Y/%m}' --no-progress-bar --log-level info \
+    --keep-icloud-recent-days "$KEEP" "${extra[@]}" > "$out" 2>&1
+  local rc=$?
+  local deleted downloaded
+  deleted=$(grep -cE "Deleted .* in iCloud|Would delete" "$out")
+  downloaded=$(grep -c "Downloaded /photos" "$out")
+  grep -vE "UserWarning|tzlocal" "$out" | grep -E "Deleted|Would delete|Downloaded|refusing|ERROR" >> "$LOG"
+  if grep -q "temporary refusing" "$out"; then
+    state partial "Apple throttled after $deleted; the rest go tomorrow" "$deleted" "$downloaded"
+  elif [ $rc = 0 ]; then
+    state ok "" "$deleted" "$downloaded"
+  else
+    state failed "icloudpd rc=$rc (see $out)" "$deleted" "$downloaded"
+  fi
+  echo "=== $(date '+%F %T') icloud-prune $mode end rc=$rc deleted=$deleted downloaded=$downloaded" >> "$LOG"
+  termux-wake-unlock 2>/dev/null
+  # Arrived in iCloud after tonight's upload: on the phone (and in Recently Deleted) now, in S3 after this.
+  if [ "$mode" = run ] && [ "$downloaded" -gt 0 ] && [ -x "$HOME/bin/tier2-sync" ]; then
+    exec 9>&-
+    "$HOME/bin/tier2-sync" start >/dev/null
+  fi
+  return $rc
+}
+
+case "${1:-status}" in
+  run) run run ;;
+  dry-run) run dry-run ;;
+  status)
+    [ -f "$STATE" ] && python3 -c 'import json,sys;s=json.load(open(sys.argv[1]));print(s.get("status","?").upper(), s.get("at",""), s.get("note",""), "| deleted:", s.get("deleted","-"), "| last ok:", s.get("last_ok","never"))' "$STATE" || echo "NEVER RUN (keep days: ${KEEP:-off})" ;;
+  *) sed -n '2,8p' "$0"; exit 2 ;;
+esac

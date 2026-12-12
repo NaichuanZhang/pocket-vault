@@ -169,6 +169,17 @@ Watch out for:
 - Encrypted mode: save both crypt passwords in a password manager **before** relying on the archive. Without them nobody,
   including you, can read it.
 
+## Freeing iCloud (`icloud-prune`, opt-in)
+
+Set `ICLOUD_PRUNE_KEEP_DAYS=N` in `vault.conf` and the daily order becomes **download** (`icloud-nightly`) →
+**upload** (`tier2-sync`) → **delete from iCloud** (`icloud-prune`, started by `tier2-sync` after a successful run).
+It skips (and the next night tries again) unless the upload succeeded today, `rclone check` finds every file under
+`iCloud-Photos/` in the archive, and no other icloudpd run is going. Then `icloudpd --keep-icloud-recent-days N`
+deletes assets older than N days that exist on the phone. Deleted items sit in iCloud's Recently Deleted for 30 days,
+and they disappear from every device that uses iCloud Photos. Apple throttles bulk deletes (roughly 600 in a row);
+a throttled run stops, and the rest go the next night. `icloud-prune dry-run` lists what would go; `icloud-prune
+status` shows the last result (state in `~/.backup-dash/icloud-prune/`).
+
 ## Restore
 
 ```bash
