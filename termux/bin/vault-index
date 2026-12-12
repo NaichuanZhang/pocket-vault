@@ -2,12 +2,12 @@
 """vault-index: searchable catalog + thumbnails of everything under $BACKUP_ROOT.
 
 The archive in S3 Deep Archive can't be read without a paid, 12-48 h restore, so this index is what you
-browse instead. It lives on the phone and is mirrored (encrypted, S3 Standard) to vault-index: so it
-survives losing the phone.
+browse instead. It lives on the phone and is mirrored (S3 Standard) to vault-index: (encrypted mode) or
+vault-plain-index: (TIER2_ENCRYPT=0) so it survives losing the phone.
 
     vault-index update    scan for new/changed files, read metadata, hash, make thumbnails
     vault-index s3        record which files are in the archive (bucket listing only, no retrieval)
-    vault-index mirror    pack thumbnails per month and upload index + thumbs to vault-index:
+    vault-index mirror    pack thumbnails per month and upload index + thumbs to the index remote
     vault-index run       update + s3 + mirror (what tier2-sync calls after a good upload)
     vault-index stats     counts by source / kind / year, coverage of thumbs, GPS, archive
     vault-index find TEXT search path, title, description, camera, people, albums
@@ -66,6 +66,10 @@ THUMB_PX = 320
 # Leave a couple of cores for the upload and the phone itself.
 JOBS = max(1, int(os.environ.get("VAULT_INDEX_JOBS") or CONF.get("VAULT_INDEX_JOBS") or min(5, (os.cpu_count() or 2) - 2)))
 SCHEMA = 1
+# Must match tier2-sync: encrypted (vault: / vault-index:, keys under data/) or plain (vault-plain: /
+# vault-plain-index:, keys under photos/ with the same relative paths as on the phone).
+ENCRYPT = (os.environ.get("TIER2_ENCRYPT") or CONF.get("TIER2_ENCRYPT") or "1") != "0"
+ARCHIVE_REMOTE, INDEX_REMOTE, ARCHIVE_PREFIX = ("vault:", "vault-index:", "data/") if ENCRYPT else ("vault-plain:", "vault-plain-index:", "photos/")
 
 IMAGE = {".jpg", ".jpeg", ".heic", ".heif", ".png", ".gif", ".webp", ".tif", ".tiff", ".bmp", ".dng"}
 RAW = {".nef", ".cr2", ".cr3", ".arw", ".raf", ".orf", ".rw2"}
@@ -92,7 +96,7 @@ COLUMNS = """
     thumb_err TEXT,
     exif_json TEXT,                 -- full exiftool -json -G -n output for the file
     indexed_at TEXT,
-    s3_key TEXT,                    -- encrypted object key under the bucket's data/ prefix
+    s3_key TEXT,                    -- object key in the bucket (data/<encrypted> or photos/<path>)
     s3_size INTEGER, s3_uploaded TEXT, s3_seen TEXT,
     on_phone INTEGER DEFAULT 1      -- 0 once the file is gone from the phone (it stays in the archive)
 """
@@ -537,12 +541,13 @@ def pair_live_photos(c):
 
 
 def cmd_s3():
-    """Fill s3_* from a listing of vault: (decrypted names) with --encrypted keys. List requests only."""
+    """Fill s3_* from a listing of the archive remote (decrypted names + keys in encrypted mode). List requests only."""
     c = db()
-    r = subprocess.run(["rclone", "--config", RCLONE_CONF, "lsjson", "-R", "--files-only", "--fast-list", "--encrypted",
-                        # server modtime = upload time, and it comes with the listing; without it rclone sends a
-                        # HEAD per object to read the original mtime (tens of minutes for 10k+ objects)
-                        "--use-server-modtime", "--no-mimetype", "vault:"], capture_output=True, text=True, timeout=3600)
+    r = subprocess.run(["rclone", "--config", RCLONE_CONF, "lsjson", "-R", "--files-only", "--fast-list"]
+                       + (["--encrypted"] if ENCRYPT else [])
+                       # server modtime = upload time, and it comes with the listing; without it rclone sends a
+                       # HEAD per object to read the original mtime (tens of minutes for 10k+ objects)
+                       + ["--use-server-modtime", "--no-mimetype", ARCHIVE_REMOTE], capture_output=True, text=True, timeout=3600)
     if r.returncode != 0:
         sys.exit("rclone lsjson failed: " + r.stderr.strip()[-400:])
     items = json.loads(r.stdout or "[]")
@@ -550,7 +555,7 @@ def cmd_s3():
     n = 0
     for it in items:
         cur = c.execute("UPDATE files SET s3_key = ?, s3_size = ?, s3_uploaded = ?, s3_seen = ? WHERE path = ?",
-                        ("data/" + it.get("EncryptedPath", ""), it.get("Size"), it.get("ModTime"), ts, it["Path"]))
+                        (ARCHIVE_PREFIX + (it.get("EncryptedPath", "") if ENCRYPT else it["Path"]), it.get("Size"), it.get("ModTime"), ts, it["Path"]))
         n += cur.rowcount
     c.execute("INSERT OR REPLACE INTO meta VALUES ('s3_listed_at', ?)", (ts,))
     c.commit()
@@ -559,7 +564,7 @@ def cmd_s3():
 
 
 def cmd_mirror():
-    """Pack thumbs per month (only months that changed) + a consistent catalog snapshot; upload to vault-index:."""
+    """Pack thumbs per month (only months that changed) + a consistent catalog snapshot; upload to the index remote."""
     os.makedirs(os.path.join(PACK, "thumbs"), exist_ok=True)
     changed = 0
     if os.path.isdir(THUMBS):
@@ -597,7 +602,7 @@ def cmd_mirror():
     os.replace(os.path.join(PACK, "catalog.sqlite.gz.tmp"), os.path.join(PACK, "catalog.sqlite.gz"))
     os.unlink(snap)
     log(f"packed {changed} changed month(s); uploading")
-    r = subprocess.run(["rclone", "--config", RCLONE_CONF, "copy", PACK, "vault-index:", "--checksum", "--transfers", "2",
+    r = subprocess.run(["rclone", "--config", RCLONE_CONF, "copy", PACK, INDEX_REMOTE, "--checksum", "--transfers", "2",
                         "--s3-chunk-size", "16M", "--retries", "5", "--stats-one-line", "-v"], capture_output=True, text=True)
     sys.stdout.write("\n".join(l for l in r.stderr.splitlines() if "Copied" in l or "ERROR" in l)[-2000:] + "\n")
     if r.returncode != 0:

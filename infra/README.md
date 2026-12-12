@@ -48,6 +48,7 @@ Defaults are in `bin/app.ts`. A `-c` flag beats `cdk.local.json`, which beats th
 | `dataNoncurrentDays` | `365` | At least 180, the Deep Archive minimum billed duration |
 | `indexNoncurrentDays` | `90` | |
 | `objectLockDays` | `0` | Must be chosen **before** the first deploy |
+| `retireEncrypted` | `false` | `true` expires everything under `data/` + `index/` (the rclone-crypt prefixes) after a verified switch to plain mode; see docs/tier2-s3.md |
 
 ## After deploying: the keys
 

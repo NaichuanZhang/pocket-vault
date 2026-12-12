@@ -80,11 +80,35 @@ test("lifecycle: data -> Deep Archive, old versions expire, stale multipart abor
           Transitions: [{ StorageClass: "DEEP_ARCHIVE", TransitionInDays: 0 }],
           NoncurrentVersionExpiration: { NoncurrentDays: 365 },
         }),
+        Match.objectLike({
+          Id: "photos-to-deep-archive",
+          Prefix: "photos/",
+          Transitions: [{ StorageClass: "DEEP_ARCHIVE", TransitionInDays: 0 }],
+          NoncurrentVersionExpiration: { NoncurrentDays: 365 },
+        }),
         Match.objectLike({ Id: "index-old-versions", Prefix: "index/", NoncurrentVersionExpiration: { NoncurrentDays: 90 } }),
+        Match.objectLike({ Id: "catalog-old-versions", Prefix: "catalog/", NoncurrentVersionExpiration: { NoncurrentDays: 90 } }),
         Match.objectLike({ Id: "abort-stale-multipart", AbortIncompleteMultipartUpload: { DaysAfterInitiation: 7 } }),
       ]),
     },
   });
+});
+
+test("current objects never expire unless retireEncrypted is set", () => {
+  const rules = (t: Template) =>
+    Object.values(t.findResources("AWS::S3::Bucket"))[0].Properties.LifecycleConfiguration.Rules as Array<Record<string, unknown>>;
+  for (const r of rules(synth())) assert.equal(r.ExpirationInDays, undefined, `rule ${r.Id} must not expire objects`);
+  const retired = rules(synth({ retireEncrypted: true }));
+  const expiring = retired.filter((r) => r.ExpirationInDays !== undefined).map((r) => r.Prefix).sort();
+  assert.deepEqual(expiring, ["data/", "index/"], "only the encrypted prefixes are retired");
+  const photos = retired.find((r) => r.Prefix === "photos/")!;
+  assert.ok(photos.Transitions, "plain archive keeps its Deep Archive transition");
+  assert.ok(retired.some((r) => r.ExpiredObjectDeleteMarker === true), "delete markers cleaned up");
+});
+
+test("both users can reach the plain and the encrypted prefixes", () => {
+  const json = JSON.stringify(synth().toJSON());
+  for (const p of ["data/*", "index/*", "photos/*", "catalog/*"]) assert.ok(json.includes(`/${p}`), `${p} granted`);
 });
 
 test("backup user can upload but never restore, delete or reconfigure", () => {

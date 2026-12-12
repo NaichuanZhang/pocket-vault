@@ -2,14 +2,14 @@
 
 > **Infrastructure:** [`infra/`](../infra/README.md) creates the bucket, lifecycle rules, the append-only phone user and an optional budget alert (AWS CDK). The upload job is `termux/bin/tier2-sync`, and the index is `termux/bin/vault-index`.
 
-Tier 1 keeps one copy, in one place, on one device. Tier 2 adds an **off-site, encrypted, append-only** copy
-that costs about **$1 per TB per month**.
+Tier 1 keeps one copy, in one place, on one device. Tier 2 adds an **off-site, append-only** copy, encrypted on
+the phone by default, that costs about **$1 per TB per month**.
 
 ## Goals
 
 1. Survives the phone being lost, wiped or stolen, and survives a bad script or a compromised phone
    deleting things.
-2. AWS never sees plaintext file contents or names.
+2. In encrypted mode (the default), AWS never sees plaintext file contents or names.
 3. You can browse what's in the archive (thumbnails, dates, places) **without** paying for a restore.
 4. Restores are rare, slow (12–48 h) and cheap. That's the deal Deep Archive offers.
 
@@ -26,13 +26,34 @@ that costs about **$1 per TB per month**.
 | Verify | `tier2-sync check`: name + size against the bucket listing (no retrieval) | Catches upload gaps. `rclone cryptcheck` can't be used on Deep Archive: it needs to read each object's header |
 | Restore drill | Quarterly: Bulk-restore 5 random files and open them | Proves both the passphrase and the procedure work |
 
+### Encrypted or plain (`TIER2_ENCRYPT` in `vault.conf`)
+
+| | Encrypted (`TIER2_ENCRYPT=1`, default) | Plain (`TIER2_ENCRYPT=0`) |
+|---|---|---|
+| Bucket prefixes | `data/` (archive), `index/` (index) | `photos/` (archive), `catalog/` (index) |
+| rclone remotes | `vault:` / `vault-index:` (crypt) | `vault-plain:` / `vault-plain-index:` (alias) |
+| Who can read it | Only someone with the crypt passwords | Anyone with either access key, a shell on the phone, or your AWS account |
+| Browse in the AWS console | No (names are ciphertext) | Yes, same paths as on the phone (downloading still needs a restore) |
+| Lose the passwords | Archive is unreadable, forever | Nothing to lose |
+| Verify | `tier2-sync check`: name + size | `tier2-sync check`: MD5 per file from the listing, works in Deep Archive too |
+
+SSE-S3 (AWS-managed AES-256) is on in both modes; it is AWS's default for every object and can't be turned off.
+It protects AWS's disks, not against key holders.
+
+**Switching an existing archive** is a re-upload, not a setting: add the plain remotes to `tier2.conf` and
+`restore.conf` (`type = alias`, `remote = <s3 remote>:YOUR-BUCKET/photos` and `.../catalog`), set
+`TIER2_ENCRYPT=0`, run `tier2-sync run`, then `tier2-sync check` and `vault-index run`. Once the plain copy is
+verified, retire the encrypted one with `cdk deploy -c retireEncrypted=true` (a lifecycle rule that expires
+`data/` and `index/`; Deep Archive objects younger than 180 days are billed for the rest of their minimum).
+Keep the crypt passwords until that has finished.
+
 ### The index (`vault-index`)
 
 Deep Archive objects can't be read without a restore, so `termux/bin/vault-index` keeps a browsable index on the
-phone and mirrors it, encrypted, to **S3 Standard** under `index/` (about $0.023/GB-mo; roughly 300 MB for
+phone and mirrors it to **S3 Standard** under `index/` (encrypted) or `catalog/` (plain) (about $0.023/GB-mo; roughly 300 MB for
 17k files). Restore only what the index shows you need.
 
-| Piece | On the phone (`~/.local/share/pocket-vault/index/`) | In S3 (`vault-index:`) |
+| Piece | On the phone (`~/.local/share/pocket-vault/index/`) | In S3 (`vault-index:` / `vault-plain-index:`) |
 |---|---|---|
 | Catalog | `catalog.sqlite`, table `files`, one row per file under `$BACKUP_ROOT` | `catalog.sqlite.gz` (a gzipped `VACUUM INTO` snapshot, ~10 MB for 17k files) |
 | Thumbnails | `thumbs/YYYY-MM/<sha256[:16]>.jpg`, 320 px, content-addressed | `thumbs/YYYY-MM.zip`, one zip per month, so there are few objects |
@@ -49,7 +70,7 @@ Columns in `files`:
 - **Live Photos:** `content_id` and `live_pair`. The still and the video are paired by Apple's
   ContentIdentifier, or for Google exports, which drop it, by name and a duration of 4 s or less.
 - **All metadata:** `exif_json`, the full `exiftool -json -G -n -a` output for the file.
-- **Archive:** `s3_key` (the encrypted object key), `s3_size`, `s3_uploaded`, `s3_seen`, filled in by
+- **Archive:** `s3_key` (the object key: `data/<ciphertext>` or `photos/<path>`), `s3_size`, `s3_uploaded`, `s3_seen`, filled in by
   `vault-index s3` from a bucket *listing*, so it costs no retrieval.
 
 How it runs:
@@ -116,7 +137,7 @@ filename_encryption = standard
 
 ```bash
 tier2-sync run       # rclone copy $BACKUP_ROOT vault: --update --use-server-modtime, Wi-Fi only, bandwidth-capped
-tier2-sync check     # rclone check --size-only --one-way (listing only)
+tier2-sync check     # rclone check --one-way (listing only): --size-only when encrypted, MD5 when plain
 ```
 
 ## Cost, for 50 GB and about 10k files
@@ -145,16 +166,18 @@ Watch out for:
 - The upload is capped by `TIER2_BWLIMIT` in `vault.conf` (default `08:00,2M 23:00,6M`). An uncapped first upload
   can saturate a home uplink badly enough that the phone drops off Tailscale.
 - State is kept in `~/.backup-dash/tier2/state.json`, with the log in `upload.log`.
-- Save both crypt passwords in a password manager **before** relying on the archive. Without them nobody,
+- Encrypted mode: save both crypt passwords in a password manager **before** relying on the archive. Without them nobody,
   including you, can read it.
 
 ## Restore
 
 ```bash
 # 1. find the file in the index (catalog.sqlite / thumbnails), then:
-rclone backend restore vault:iCloud-Photos/2024/05 -o priority=Bulk -o lifetime=7
+# (crypt remotes can't issue restores: use the underlying S3 remote with the encrypted path, or in plain
+#  mode simply the plain path, e.g. s3restore:YOUR-BUCKET/photos/iCloud-Photos/2024/05)
+rclone backend restore <s3-remote>:YOUR-BUCKET/photos/iCloud-Photos/2024/05 -o priority=Bulk -o lifetime=7
 # 2. wait 12–48 h, then
-rclone copy vault:iCloud-Photos/2024/05 ./restore/
+rclone copy vault-plain:iCloud-Photos/2024/05 ./restore/    # or vault: in encrypted mode
 ```
 
 ## Open questions before building

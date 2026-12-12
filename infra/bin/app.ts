@@ -17,6 +17,7 @@ const DEFAULTS: Record<string, unknown> = {
   dataNoncurrentDays: 365,
   indexNoncurrentDays: 90,
   objectLockDays: 0,
+  retireEncrypted: false,
 };
 const get = (k: string): unknown => app.node.tryGetContext(k) ?? local[k] ?? DEFAULTS[k];
 const num = (k: string): number => Number(get(k));
@@ -33,6 +34,7 @@ const settings: VaultSettings = {
   dataNoncurrentDays: num("dataNoncurrentDays"),
   indexNoncurrentDays: num("indexNoncurrentDays"),
   objectLockDays: num("objectLockDays"),
+  retireEncrypted: String(get("retireEncrypted")) === "true",
 };
 
 new VaultStack(app, "PocketVault", {

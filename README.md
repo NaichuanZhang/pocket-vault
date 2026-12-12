@@ -6,7 +6,7 @@ pocket-vault runs in [Termux](https://termux.dev) on a phone that stays plugged 
 everything reachable in iCloud (Photos, Drive, Contacts, Calendars, Reminders, Notes) onto the phone. It also
 imports a one-time Google Photos Takeout and drops exact duplicates. A small dashboard app on the phone shows, in
 plain English, what ran, what failed and what changed, and it retries failed nights by itself. A second tier
-keeps an encrypted, append-only copy in S3 Glacier Deep Archive, plus a thumbnail index on the phone, so you can browse
+keeps an append-only copy (encrypted on the phone by default, or plain files if you prefer) in S3 Glacier Deep Archive, plus a thumbnail index on the phone, so you can browse
 everything without paying for a restore.
 
 <p align="center"><img src="docs/img/dashboard.png" width="300" alt="Backup Status app on the phone"></p>

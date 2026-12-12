@@ -198,6 +198,36 @@ class VaultIndex(unittest.TestCase):
         self.assertEqual(calls[0][:4], ["rclone", "--config", self.vi.RCLONE_CONF, "copy"])
         self.assertIn("vault-index:", calls[0])
 
+    def test_s3_listing_encrypted_and_plain(self):
+        import types
+        self.vi.cmd_update()
+        rel = "iCloud-Photos/2023/11/IMG_0001.HEIC"
+        for encrypt, remote, key in ((True, "vault:", "data/ENC/abc"), (False, "vault-plain:", "photos/" + rel)):
+            item = {"Path": rel, "Size": 10, "ModTime": "2026-12-11T00:00:00Z"}
+            if encrypt:
+                item["EncryptedPath"] = "ENC/abc"
+            calls = []
+            fake = lambda cmd, **k: calls.append(cmd) or types.SimpleNamespace(returncode=0, stderr="", stdout=json.dumps([item]))
+            saved = (self.vi.ENCRYPT, self.vi.ARCHIVE_REMOTE, self.vi.ARCHIVE_PREFIX, self.vi.subprocess.run)
+            self.vi.ENCRYPT, self.vi.ARCHIVE_REMOTE, self.vi.ARCHIVE_PREFIX = encrypt, remote, "data/" if encrypt else "photos/"
+            self.vi.subprocess.run = fake
+            try:
+                self.vi.cmd_s3()
+            finally:
+                self.vi.ENCRYPT, self.vi.ARCHIVE_REMOTE, self.vi.ARCHIVE_PREFIX, self.vi.subprocess.run = saved
+            self.assertEqual(calls[0][-1], remote)
+            self.assertEqual("--encrypted" in calls[0], encrypt)
+            self.assertEqual(self.rows()[rel]["s3_key"], key)
+
+    def test_plain_mode_from_config(self):
+        os.environ["TIER2_ENCRYPT"] = "0"
+        try:
+            vi = load({})
+        finally:
+            del os.environ["TIER2_ENCRYPT"]
+        self.assertEqual((vi.ENCRYPT, vi.ARCHIVE_REMOTE, vi.INDEX_REMOTE, vi.ARCHIVE_PREFIX),
+                         (False, "vault-plain:", "vault-plain-index:", "photos/"))
+
     def test_jpeg_size_reads_sof(self):
         p = self.idx.parent / "x.jpg"
         subprocess.run([str(self.bin / "vips"), "copy", "a.heic[thumbnail]", str(p) + "[Q=92]"], check=True)

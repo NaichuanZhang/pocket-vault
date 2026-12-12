@@ -4,9 +4,18 @@ import * as s3 from "aws-cdk-lib/aws-s3";
 import * as iam from "aws-cdk-lib/aws-iam";
 import * as budgets from "aws-cdk-lib/aws-budgets";
 
-/** Key prefixes inside the bucket. Everything under them is rclone-crypt ciphertext. */
+/**
+ * Key prefixes inside the bucket.
+ * - photos/ + catalog/: plain files (TIER2_ENCRYPT=0) — browsable, readable by anyone holding a key.
+ * - data/ + index/: rclone-crypt ciphertext (TIER2_ENCRYPT=1, the default for new installs).
+ * Archive prefixes go to Deep Archive; index prefixes stay STANDARD.
+ */
 export const DATA_PREFIX = "data/";
 export const INDEX_PREFIX = "index/";
+export const PHOTOS_PREFIX = "photos/";
+export const CATALOG_PREFIX = "catalog/";
+export const ARCHIVE_PREFIXES = [DATA_PREFIX, PHOTOS_PREFIX];
+export const INDEX_PREFIXES = [INDEX_PREFIX, CATALOG_PREFIX];
 
 export interface VaultSettings {
   /** Globally unique S3 bucket name. */
@@ -21,6 +30,12 @@ export interface VaultSettings {
   indexNoncurrentDays: number;
   /** Object Lock (governance) default retention in days; 0 = off. Can only be turned on when the bucket is created. */
   objectLockDays: number;
+  /**
+   * Expire everything under the encrypted prefixes (data/, index/) — current and old versions.
+   * Only for after a verified switch to plain mode. Deep Archive objects younger than 180 days are billed
+   * for the remainder of their minimum. Default false.
+   */
+  retireEncrypted?: boolean;
 }
 
 export interface VaultStackProps extends cdk.StackProps {
@@ -92,7 +107,8 @@ export class VaultStack extends cdk.Stack {
       versioned: true,
       blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
       objectOwnership: s3.ObjectOwnership.BUCKET_OWNER_ENFORCED,
-      // Contents are already encrypted on the phone by rclone crypt; SSE-S3 is free defence in depth.
+      // SSE-S3 is AWS's mandatory default (free, transparent). It protects the disks, not against key holders;
+      // only rclone crypt (encrypted mode) does that.
       encryption: s3.BucketEncryption.S3_MANAGED,
       enforceSSL: true,
       minimumTLSVersion: 1.2,
@@ -105,25 +121,11 @@ export class VaultStack extends cdk.Stack {
             objectLockDefaultRetention: s3.ObjectLockRetention.governance(cdk.Duration.days(s.objectLockDays)),
           }
         : {}),
-      lifecycleRules: [
-        {
-          id: "data-to-deep-archive",
-          prefix: DATA_PREFIX,
-          // rclone uploads straight to DEEP_ARCHIVE; this only catches anything that landed in STANDARD.
-          transitions: [{ storageClass: s3.StorageClass.DEEP_ARCHIVE, transitionAfter: cdk.Duration.days(0) }],
-          noncurrentVersionExpiration: cdk.Duration.days(s.dataNoncurrentDays),
-        },
-        {
-          id: "index-old-versions",
-          prefix: INDEX_PREFIX,
-          noncurrentVersionExpiration: cdk.Duration.days(s.indexNoncurrentDays),
-        },
-        { id: "abort-stale-multipart", abortIncompleteMultipartUploadAfter: cdk.Duration.days(7) },
-      ],
+      lifecycleRules: lifecycleRules(s),
     });
 
     const objects = this.bucket.arnForObjects("*");
-    const vaultObjects = [this.bucket.arnForObjects(`${DATA_PREFIX}*`), this.bucket.arnForObjects(`${INDEX_PREFIX}*`)];
+    const vaultObjects = [...ARCHIVE_PREFIXES, ...INDEX_PREFIXES].map((p) => this.bucket.arnForObjects(`${p}*`));
 
     // Backup identity (lives in the phone's tier-2 rclone config, used every night).
     // Upload only: no restores (they cost money), no version history, no deletes.
@@ -197,9 +199,42 @@ export class VaultStack extends cdk.Stack {
     });
     new cdk.CfnOutput(this, "RcloneRemotes", {
       description: "Remote names and paths the phone's rclone.conf should use",
-      value: `region=${region} no_check_bucket=true | data: ${s.bucketName}/data (DEEP_ARCHIVE) | index: ${s.bucketName}/index (STANDARD)`,
+      value: `region=${region} no_check_bucket=true storage_class=STANDARD | plain: ${s.bucketName}/photos + ${s.bucketName}/catalog | encrypted: ${s.bucketName}/data + ${s.bucketName}/index`,
     });
   }
+}
+
+/** Lifecycle: archive prefixes -> Deep Archive on day 0; old versions expire; optional retirement of data/ + index/. */
+export function lifecycleRules(s: VaultSettings): s3.LifecycleRule[] {
+  const rules: s3.LifecycleRule[] = [];
+  for (const prefix of ARCHIVE_PREFIXES) {
+    const retire = s.retireEncrypted && prefix === DATA_PREFIX;
+    rules.push({
+      id: `${prefix.slice(0, -1)}-to-deep-archive`,
+      prefix,
+      // Uploads arrive as STANDARD (some org SCPs block writing DEEP_ARCHIVE directly); this moves them.
+      transitions: retire ? undefined : [{ storageClass: s3.StorageClass.DEEP_ARCHIVE, transitionAfter: cdk.Duration.days(0) }],
+      ...(retire
+        ? { expiration: cdk.Duration.days(1), noncurrentVersionExpiration: cdk.Duration.days(1) }
+        : { noncurrentVersionExpiration: cdk.Duration.days(s.dataNoncurrentDays) }),
+    });
+  }
+  for (const prefix of INDEX_PREFIXES) {
+    const retire = s.retireEncrypted && prefix === INDEX_PREFIX;
+    rules.push({
+      id: `${prefix.slice(0, -1)}-old-versions`,
+      prefix,
+      ...(retire
+        ? { expiration: cdk.Duration.days(1), noncurrentVersionExpiration: cdk.Duration.days(1) }
+        : { noncurrentVersionExpiration: cdk.Duration.days(s.indexNoncurrentDays) }),
+    });
+  }
+  if (s.retireEncrypted) {
+    // After expiry, versioning leaves delete markers; clean those up too.
+    rules.push({ id: "retire-delete-markers", expiredObjectDeleteMarker: true });
+  }
+  rules.push({ id: "abort-stale-multipart", abortIncompleteMultipartUploadAfter: cdk.Duration.days(7) });
+  return rules;
 }
 
 const BUCKET_RE = /^(?!xn--)(?!.*-s3alias$)(?!.*\.\.)[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;

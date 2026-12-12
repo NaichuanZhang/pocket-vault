@@ -1,10 +1,11 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# Tier 2: encrypted, copy-only upload of $BACKUP_ROOT to S3 Deep Archive.
+# Tier 2: copy-only upload of $BACKUP_ROOT to S3 Deep Archive (rclone-crypt encrypted, or plain files).
 #
 #   tier2-sync run      upload now (foreground); refuses to run off Wi-Fi
 #   tier2-sync start    same, in the background
 #   tier2-sync status   one-line state (RUNNING / last result)
-#   tier2-sync check    compare local vs archive by name+size (listing only, no retrieval cost)
+#   tier2-sync check    compare local vs archive (listing only, no retrieval cost): MD5 in plain mode,
+#                       name+size in encrypted mode
 #
 # Credentials: ~/.config/pocket-vault/tier2.conf (backup identity: upload only, can't restore or delete).
 # The restore identity lives in restore.conf and is never used here.
@@ -15,7 +16,9 @@ ROOT="${BACKUP_ROOT:-/storage/emulated/0/Backup}"
 RCONF="$CONF_DIR/tier2.conf"
 ST="$HOME/.backup-dash/tier2"; mkdir -p "$ST"
 LOG="$ST/upload.log"; STATE="$ST/state.json"; LOCK="$ST/lock"
-REMOTE="vault:"
+# TIER2_ENCRYPT=1 (default): rclone crypt remote vault: -> <bucket>/data (names + content encrypted).
+# TIER2_ENCRYPT=0: plain remote vault-plain: -> <bucket>/photos (browsable; readable by any key holder).
+if [ "${TIER2_ENCRYPT:-1}" = 0 ]; then REMOTE="vault-plain:"; CHECK_MODE=(); else REMOTE="vault:"; CHECK_MODE=(--size-only); fi
 # Upload cap so the phone stays reachable (SSH, Tailscale) and the home uplink isn't saturated.
 # rclone --bwlimit syntax, e.g. "4M" or "08:00,2M 23:00,off". Override in vault.conf.
 BWLIMIT="${TIER2_BWLIMIT:-08:00,2M 23:00,6M}"
@@ -65,7 +68,7 @@ run() {
     --log-file "$LOG" --log-level INFO
   rc=$?
   if [ $rc = 0 ]; then state ok 0 ""; else state failed $rc "rclone exit $rc (see $LOG)"; fi
-  # Refresh the photo index (new files, archive status) and mirror it to vault-index:. Its failure
+  # Refresh the photo index (new files, archive status) and mirror it to S3. Its failure
   # doesn't fail the upload; it is retried after the next one.
   if [ $rc = 0 ] && [ -x "$HOME/bin/vault-index" ]; then
     mkdir -p "$HOME/.backup-dash/index"
@@ -84,6 +87,6 @@ case "${1:-status}" in
     elif [ -f "$STATE" ]; then python3 -c 'import json,sys;s=json.load(open(sys.argv[1]));print(s.get("status","?").upper(), s.get("ended",""), s.get("note",""), "| last ok:", s.get("last_ok","never"))' "$STATE"
     else echo "NEVER RUN"; fi ;;
   check)
-    rclone --config "$RCONF" check "$ROOT" "$REMOTE" "${EXCLUDES[@]}" --size-only --one-way --fast-list 2>&1 | tail -5 ;;
+    rclone --config "$RCONF" check "$ROOT" "$REMOTE" "${EXCLUDES[@]}" "${CHECK_MODE[@]}" --one-way --fast-list 2>&1 | tail -5 ;;
   *) sed -n '2,10p' "$0"; exit 2 ;;
 esac
